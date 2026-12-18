@@ -115,11 +115,21 @@ impl CaptureBackendKind {
 /// One captured PCM frame with a monotonic timestamp measured from the start
 /// of the capture session. `timestamp` is derived from the sample clock, not
 /// wall-clock time, so it is independent of system clock changes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct CaptureFrame {
     pub frame: Frame,
     pub sequence: u64,
     pub timestamp: Duration,
+}
+
+impl fmt::Debug for CaptureFrame {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CaptureFrame")
+            .field("sequence", &self.sequence)
+            .field("timestamp", &self.timestamp)
+            .field("len", &self.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl CaptureFrame {
@@ -354,13 +364,9 @@ pub struct CaptureSession {
 }
 
 impl CaptureSession {
-    /// Stop capture and wait for the backend thread to finish. Safe to call
-    /// once; subsequent calls do nothing.
-    pub fn stop(mut self) {
-        self.stop.store(true, Ordering::Release);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
+    /// Dropping the session signals and joins its capture thread.
+    pub fn stop(self) {
+        drop(self);
     }
 
     /// True after `stop` has been requested.
@@ -382,6 +388,7 @@ impl Drop for CaptureSession {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
         if let Some(thread) = self.thread.take() {
+            thread.thread().unpark();
             let _ = thread.join();
         }
     }
@@ -631,7 +638,7 @@ impl MicrophoneCapture for TestSignalBackend {
                     sink.offer(frame);
                     sequence += 1;
                     if !interval.is_zero() {
-                        thread::sleep(interval);
+                        thread::park_timeout(interval);
                     }
                 }
                 thread_running.store(false, Ordering::Release);

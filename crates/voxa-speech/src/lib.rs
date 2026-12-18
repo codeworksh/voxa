@@ -199,6 +199,20 @@ impl<E: SpeechEngine> Worker<E> {
         input: &mut impl io::Read,
         output: &mut impl io::Write,
     ) -> Result<(), WorkerError> {
+        let result = self.serve_connection(input, output);
+        // A peer may go away during streaming or while we write an ack.
+        // Release any active engine session without producing a final.
+        if self.active.take().is_some() {
+            self.engine.cancel();
+        }
+        result
+    }
+
+    fn serve_connection(
+        &mut self,
+        input: &mut impl io::Read,
+        output: &mut impl io::Write,
+    ) -> Result<(), WorkerError> {
         let mut handshake = Handshake::new();
         let Some(hello) = read_client_hello(input)? else {
             return Ok(());
@@ -408,13 +422,6 @@ impl<E: SpeechEngine> Worker<E> {
             .with_language(engine_language(&options.language));
         match self.engine.begin_transcription(request) {
             Ok(()) => {
-                write_event(
-                    output,
-                    &Event::AudioAccepted {
-                        request_id,
-                        format: AudioFormat::CANONICAL,
-                    },
-                )?;
                 self.active = Some((
                     request_id,
                     ActiveAudio {
@@ -424,6 +431,13 @@ impl<E: SpeechEngine> Worker<E> {
                         next_preview: 1,
                     },
                 ));
+                write_event(
+                    output,
+                    &Event::AudioAccepted {
+                        request_id,
+                        format: AudioFormat::CANONICAL,
+                    },
+                )?;
                 Ok(())
             }
             Err(error) => self.terminal(request_id, engine_error(error, &model), output),
@@ -1452,32 +1466,35 @@ mod tests {
 
     #[test]
     fn eof_mid_transcription_exits_without_final_or_error() {
-        let (output, result) = run(
-            |input| {
-                write_command(
-                    input,
-                    &Command::LoadModel {
-                        request_id: id(1),
-                        model: parakeet(),
-                        unload_after_minutes: None,
-                    },
-                )
-                .unwrap();
-                write_command(
-                    input,
-                    &Command::BeginAudio {
-                        request_id: id(2),
-                        model: parakeet(),
-                        session_id: 7,
-                        format: AudioFormat::CANONICAL,
-                        options: RecognitionOptions::default(),
-                    },
-                )
-                .unwrap();
-                write_audio(input, id(2), 1, &[0; 8]).unwrap();
+        let mut worker = Worker::new(MockEngine::new());
+        let mut bytes = Vec::new();
+        let input = &mut bytes;
+        write_client_hello(input, &hello()).unwrap();
+        write_command(
+            input,
+            &Command::LoadModel {
+                request_id: id(1),
+                model: parakeet(),
+                unload_after_minutes: None,
             },
-            MockEngine::new(),
-        );
+        )
+        .unwrap();
+        write_command(
+            input,
+            &Command::BeginAudio {
+                request_id: id(2),
+                model: parakeet(),
+                session_id: 7,
+                format: AudioFormat::CANONICAL,
+                options: RecognitionOptions::default(),
+            },
+        )
+        .unwrap();
+        write_audio(input, id(2), 1, &[0; 8]).unwrap();
+        let mut output = Vec::new();
+        let result = worker.serve(&mut bytes.as_slice(), &mut output);
+        assert!(worker.active.is_none());
+        assert_eq!(worker.engine.active_samples(), None);
         assert!(result.is_ok(), "{result:?}");
         let events = events(&output);
         assert!(

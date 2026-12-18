@@ -210,6 +210,7 @@ fn concurrent_requests_are_matched_by_id_even_out_of_order() {
         }
     );
     assert!(mock.client.take_unmatched_events().is_empty());
+    assert!(mock.client.restore_target().is_none());
 }
 
 #[test]
@@ -993,6 +994,10 @@ fn cancel_session_releases_only_matching_session_and_isolates_later_replies() {
         })
     );
 
+    other.end_audio().unwrap();
+    assert!(
+        matches!(mock.wire.recv_timeout(Duration::from_secs(1)).unwrap(), Wire::Command(Command::EndAudio{request_id,..}) if request_id == other_id)
+    );
     // The next session is unaffected by late or duplicate replies from the
     // cancelled session, and still receives its own final.
     let next = mock
@@ -1290,4 +1295,199 @@ fn transport_io_error_is_distinct_from_malformed_data() {
         Some(ClientError::Transport(TransportError::Io))
     );
     assert!(mock.client.is_disconnected());
+}
+
+fn accepted(mock: &Mock) -> voxa_speech_client::AudioSession {
+    let mut audio = mock
+        .client
+        .begin_audio(parakeet(), 77, RecognitionOptions::default())
+        .unwrap();
+    mock.events
+        .send(ReadStep::Event(Event::AudioAccepted {
+            request_id: audio.request_id(),
+            format: ProtocolAudioFormat::CANONICAL,
+        }))
+        .unwrap();
+    audio.wait_accepted().unwrap();
+    audio
+}
+
+// A pong is a barrier for earlier events on the single reader thread.
+fn drain_reader(mock: &Mock) {
+    let ping = mock.client.ping().unwrap();
+    mock.events
+        .send(ReadStep::Event(Event::Pong {
+            request_id: ping.request_id(),
+        }))
+        .unwrap();
+    ping.wait_timeout(Duration::from_secs(1)).unwrap();
+}
+
+#[test]
+fn cancelled_session_stops_sending_and_discards_queued_previews() {
+    let mock = mock();
+    let mut audio = accepted(&mock);
+    let request_id = audio.request_id();
+    mock.events
+        .send(ReadStep::Event(Event::Partial {
+            request_id,
+            sequence: 1,
+            text: "test".into(),
+        }))
+        .unwrap();
+    drain_reader(&mock);
+    assert_eq!(mock.client.cancel_session(77), Ok(1));
+    assert_eq!(
+        audio.send_audio(&[0]),
+        Err(ClientError::Cancelled { request_id })
+    );
+    assert_eq!(
+        audio.end_audio(),
+        Err(ClientError::Cancelled { request_id })
+    );
+    assert_eq!(audio.recv(), Err(ClientError::Cancelled { request_id }));
+    assert!(!mock.wire.try_iter().any(|w| matches!(
+        w,
+        Wire::Audio { .. } | Wire::Command(Command::EndAudio { .. })
+    )));
+}
+
+#[test]
+fn cancellation_wins_over_an_unconsumed_final() {
+    let mock = mock();
+    let mut audio = accepted(&mock);
+    audio.end_audio().unwrap();
+    let request_id = audio.request_id();
+    mock.events
+        .send(ReadStep::Event(Event::Final {
+            request_id,
+            text: "test".into(),
+            model: parakeet(),
+            language: LanguageHint::auto(),
+            duration_ms: 1,
+            finalization_ms: 1,
+        }))
+        .unwrap();
+    drain_reader(&mock);
+    assert_eq!(mock.client.cancel_session(77), Ok(1));
+    assert_eq!(
+        audio.wait_terminal(),
+        Err(ClientError::Cancelled { request_id })
+    );
+}
+
+#[test]
+fn stale_model_replies_and_busy_replacement_do_not_change_recovery() {
+    let mock = mock();
+    let initial = mock.client.load_model(parakeet(), Some(5)).unwrap();
+    let id = initial.request_id();
+    mock.events
+        .send(ReadStep::Event(Event::ModelReady {
+            request_id: id,
+            model: parakeet(),
+            audio: ProtocolAudioFormat::CANONICAL,
+        }))
+        .unwrap();
+    initial.wait().unwrap();
+    mock.events
+        .send(ReadStep::Event(Event::ModelUnloaded { request_id: id }))
+        .unwrap();
+    drain_reader(&mock);
+    assert_eq!(mock.client.restore_target(), Some((parakeet(), Some(5))));
+    let busy = mock
+        .client
+        .load_model(ModelSpec::WhisperBase, None)
+        .unwrap();
+    mock.events
+        .send(ReadStep::Event(Event::Error {
+            request_id: busy.request_id(),
+            error: TerminalError::NotReady,
+        }))
+        .unwrap();
+    busy.wait().unwrap();
+    assert_eq!(mock.client.restore_target(), Some((parakeet(), Some(5))));
+    let abandoned = mock
+        .client
+        .load_model(ModelSpec::WhisperBase, None)
+        .unwrap();
+    let id = abandoned.request_id();
+    drop(abandoned);
+    mock.events
+        .send(ReadStep::Event(Event::ModelReady {
+            request_id: id,
+            model: ModelSpec::WhisperBase,
+            audio: ProtocolAudioFormat::CANONICAL,
+        }))
+        .unwrap();
+    drain_reader(&mock);
+    assert_ne!(
+        mock.client.restore_target(),
+        Some((ModelSpec::WhisperBase, None))
+    );
+}
+
+#[test]
+fn final_before_end_is_never_delivered() {
+    let mock = mock();
+    let mut audio = accepted(&mock);
+    mock.events
+        .send(ReadStep::Event(Event::Final {
+            request_id: audio.request_id(),
+            text: "test".into(),
+            model: parakeet(),
+            language: LanguageHint::auto(),
+            duration_ms: 1,
+            finalization_ms: 1,
+        }))
+        .unwrap();
+    drain_reader(&mock);
+    assert_eq!(audio.end_audio(), Err(ClientError::RequestFinished));
+    assert!(matches!(
+        audio.wait_terminal(),
+        Err(ClientError::Protocol(
+            ProtocolError::UnexpectedMessage { .. }
+        ))
+    ));
+}
+
+#[test]
+fn closing_does_not_wait_for_a_blocked_writer() {
+    struct Blocked(mpsc::Sender<()>, mpsc::Receiver<()>);
+    impl CommandWriter for Blocked {
+        fn write_client_hello(
+            &mut self,
+            _: &voxa_speech_protocol::ClientHello,
+        ) -> Result<(), TransportError> {
+            Ok(())
+        }
+        fn write_command(&mut self, _: &Command) -> Result<(), TransportError> {
+            self.0.send(()).unwrap();
+            let _ = self.1.recv_timeout(Duration::from_secs(5));
+            Err(TransportError::Disconnected)
+        }
+        fn write_audio(&mut self, _: RequestId, _: u32, _: &[i16]) -> Result<(), TransportError> {
+            unreachable!()
+        }
+    }
+    let (entered, started) = mpsc::channel();
+    let (release, blocked) = mpsc::channel();
+    let (_tx, events) = mpsc::channel();
+    let client = SpeechClient::connect(
+        Blocked(entered, blocked),
+        MockReader {
+            hello: Some(Ok(ProtocolWorkerHello::current("test").unwrap())),
+            events,
+        },
+        "test",
+    )
+    .unwrap();
+    let copy = client.clone();
+    let sending = std::thread::spawn(move || copy.ping().err());
+    started.recv_timeout(Duration::from_secs(1)).unwrap();
+    let start = std::time::Instant::now();
+    client.close();
+    assert!(start.elapsed() < Duration::from_secs(1));
+    assert!(client.is_disconnected());
+    release.send(()).unwrap();
+    assert_eq!(sending.join().unwrap(), Some(ClientError::Disconnected));
 }

@@ -1,0 +1,28 @@
+name: Speech IPC
+
+on:
+  pull_request:
+    paths:
+      - 'crates/voxa-speech*/**'
+      - 'crates/voxa-core/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/speech-ipc.yml'
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  worker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Exercise the worker executable, supervisor and client without models
+        run: >-
+          cargo test --locked -p voxa-speech -p voxa-speech-client
+          -p voxa-speech-protocol -p voxa-speech-transport -p voxa-speech-engine

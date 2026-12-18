@@ -422,3 +422,53 @@ fn per_session_overflow_is_reported_and_survives_release() {
     // caller can report loss instead of delivering incomplete audio.
     assert!(recording.overflowed() > 0);
 }
+
+#[test]
+fn cancel_and_shutdown_hide_queued_audio_but_stop_preserves_it() {
+    for action in ["cancel", "shutdown", "stop"] {
+        let mut recorder = continuous_recorder(1);
+        let recording = recorder
+            .start(
+                &PermissionAdapter::default(),
+                &InputSelection::SystemDefault,
+            )
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while recording.overflowed() == 0 {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(2));
+        }
+        let session = recording.session();
+        match action {
+            "cancel" => recorder.cancel(session).unwrap(),
+            "shutdown" => assert_eq!(recorder.shutdown(), Some(session)),
+            _ => {
+                recorder.stop(session).unwrap();
+                assert_eq!(receive(&recording).sequence, 0);
+            }
+        }
+        assert!(matches!(
+            recording.try_recv(),
+            Err(SessionError::Ended { .. })
+        ));
+    }
+}
+
+#[test]
+fn stopping_interrupts_a_long_interval_between_callbacks() {
+    let mut recorder = AudioRecorder::new(
+        TestSignalBackend::new()
+            .continuous()
+            .with_interval(Duration::from_secs(3)),
+    );
+    let recording = recorder
+        .start(
+            &PermissionAdapter::default(),
+            &InputSelection::SystemDefault,
+        )
+        .unwrap();
+    receive(&recording);
+    let start = Instant::now();
+    recorder.cancel(recording.session()).unwrap();
+    assert!(start.elapsed() < Duration::from_secs(1));
+}

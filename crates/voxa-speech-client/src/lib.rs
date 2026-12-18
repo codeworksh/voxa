@@ -288,76 +288,71 @@ enum Delivery {
     Error(ClientError),
 }
 
-struct PendingRequest {
-    sender: Sender<Delivery>,
-    session: Option<u64>,
-}
-
 struct ConnectionState {
-    pending: HashMap<RequestId, PendingRequest>,
+    pending: HashMap<RequestId, Sender<Delivery>>,
+    // Keep an attempt cancellable until the consumer claims its terminal
+    // event. The reader may have already queued it and removed the sender.
+    audio: HashMap<RequestId, (u64, Arc<AtomicBool>)>,
     closed: Option<ClientError>,
 }
 
+type ModelTarget = (ModelSpec, Option<u16>);
+
 #[derive(Default)]
 struct ModelTracking {
-    /// The model the caller most recently asked to load, including its idle
-    /// unload preference, until the worker confirms or rejects that load.
-    pending_loads: HashMap<RequestId, (ModelSpec, Option<u16>)>,
-    latest_load: Option<RequestId>,
-    /// The last model the worker confirmed ready on this connection.
-    ready: Option<(ModelSpec, Option<u16>)>,
+    // Register under the writer lock. Concurrent callers can allocate IDs
+    // in a different order from the commands actually seen by the worker.
+    pending: VecDeque<(RequestId, Option<ModelTarget>)>,
+    ready: Option<ModelTarget>,
 }
 
 impl ModelTracking {
-    fn record_load(
-        &mut self,
-        request_id: RequestId,
-        model: ModelSpec,
-        unload_after_minutes: Option<u16>,
-    ) {
-        self.pending_loads
-            .insert(request_id, (model, unload_after_minutes));
-        self.latest_load = Some(request_id);
+    fn record(&mut self, command: &Command) {
+        match command {
+            Command::LoadModel {
+                request_id,
+                model,
+                unload_after_minutes,
+            } => self
+                .pending
+                .push_back((*request_id, Some((model.clone(), *unload_after_minutes)))),
+            Command::UnloadModel { request_id } => self.pending.push_back((*request_id, None)),
+            _ => {}
+        }
     }
 
-    fn ready(&mut self, request_id: RequestId, model: ModelSpec) {
-        // Ignore a late model_ready for a request this connection no longer
-        // tracks so a stale reply cannot overwrite newer model state.
-        let Some((_, minutes)) = self.pending_loads.remove(&request_id) else {
+    fn settle(&mut self, id: RequestId, event: Option<&Event>) {
+        let Some(index) = self.pending.iter().position(|(request, _)| *request == id) else {
             return;
         };
-        if self.latest_load == Some(request_id) {
-            self.latest_load = None;
+        let (_, target) = self.pending.remove(index).unwrap();
+        // Busy rejections happen before the worker touches the current model.
+        if matches!(
+            event,
+            Some(Event::Error {
+                error: TerminalError::NotReady,
+                ..
+            })
+        ) {
+            return;
         }
-        self.ready = Some((model, minutes));
+        // A later completed operation supersedes earlier outstanding ones.
+        // Their callers still get replies but cannot roll back readiness.
+        self.pending.drain(..index);
+        self.ready = match (target, event) {
+            (Some((requested, minutes)), Some(Event::ModelReady { model, .. }))
+                if requested == *model =>
+            {
+                Some((requested, minutes))
+            }
+            _ => None,
+        };
     }
 
-    fn request_failed(&mut self, request_id: RequestId) {
-        self.pending_loads.remove(&request_id);
-        if self.latest_load == Some(request_id) {
-            self.latest_load = None;
-            // A failed replacement releases any previously idle model, so the
-            // worker cannot claim readiness for the wrong model and a later
-            // restart must not restore the old model as if it were ready.
-            self.ready = None;
-        }
-    }
-
-    fn unloaded(&mut self) {
-        self.ready = None;
-    }
-
-    fn loaded_model(&self) -> Option<ModelSpec> {
-        self.ready.as_ref().map(|(model, _)| model.clone())
-    }
-
-    fn restore_target(&self) -> Option<(ModelSpec, Option<u16>)> {
-        if let Some(request_id) = self.latest_load
-            && let Some(target) = self.pending_loads.get(&request_id)
-        {
-            return Some(target.clone());
-        }
-        self.ready.clone()
+    fn restore_target(&self) -> Option<ModelTarget> {
+        self.pending
+            .back()
+            .map_or_else(|| self.ready.clone(), |(_, target)| target.clone())
     }
 }
 
@@ -373,6 +368,7 @@ impl Shared {
         Self {
             state: Mutex::new(ConnectionState {
                 pending: HashMap::new(),
+                audio: HashMap::new(),
                 closed: None,
             }),
             models: Mutex::new(ModelTracking::default()),
@@ -384,35 +380,43 @@ impl Shared {
     fn register(
         &self,
         id: RequestId,
-        session: Option<u64>,
+        session: Option<(u64, Arc<AtomicBool>)>,
     ) -> Result<Receiver<Delivery>, ClientError> {
         let mut state = self.state.lock().unwrap();
         if let Some(error) = &state.closed {
             return Err(error.clone());
         }
         let (sender, receiver) = mpsc::channel();
-        state.pending.insert(id, PendingRequest { sender, session });
+        if let Some(session) = session {
+            state.audio.insert(id, session);
+        }
+        state.pending.insert(id, sender);
         Ok(receiver)
     }
 
     fn abandon(&self, id: RequestId) -> bool {
-        self.state.lock().unwrap().pending.remove(&id).is_some()
+        let mut state = self.state.lock().unwrap();
+        state.audio.remove(&id);
+        if state.pending.remove(&id).is_some() {
+            self.models.lock().unwrap().settle(id, None);
+            return true;
+        }
+        false
     }
 
-    fn abandon_session(&self, session_id: u64) -> Vec<(RequestId, Sender<Delivery>)> {
+    fn abandon_session(&self, session_id: u64) -> Vec<(RequestId, Option<Sender<Delivery>>)> {
         let mut state = self.state.lock().unwrap();
-        let ids: Vec<RequestId> = state
-            .pending
-            .iter()
-            .filter_map(|(id, pending)| (pending.session == Some(session_id)).then_some(*id))
-            .collect();
+        let mut ids = Vec::new();
+        state.audio.retain(|id, (session, cancelled)| {
+            if *session != session_id {
+                return true;
+            }
+            cancelled.store(true, Ordering::Release);
+            ids.push(*id);
+            false
+        });
         ids.into_iter()
-            .filter_map(|id| {
-                state
-                    .pending
-                    .remove(&id)
-                    .map(|pending| (id, pending.sender))
-            })
+            .map(|id| (id, state.pending.remove(&id)))
             .collect()
     }
 
@@ -426,7 +430,7 @@ impl Shared {
             std::mem::take(&mut state.pending)
         };
         for (_, pending) in pending {
-            let _ = pending.sender.send(Delivery::Error(error.clone()));
+            let _ = pending.send(Delivery::Error(error.clone()));
         }
     }
 
@@ -439,7 +443,12 @@ impl Shared {
     }
 
     fn loaded_model(&self) -> Option<ModelSpec> {
-        self.models.lock().unwrap().loaded_model()
+        self.models
+            .lock()
+            .unwrap()
+            .ready
+            .as_ref()
+            .map(|(model, _)| model.clone())
     }
 
     fn restore_target(&self) -> Option<(ModelSpec, Option<u16>)> {
@@ -451,20 +460,6 @@ impl Shared {
             self.close(ClientError::WorkerShutdown { reason: *reason });
             return false;
         }
-        match &event {
-            Event::ModelReady {
-                request_id, model, ..
-            } => self
-                .models
-                .lock()
-                .unwrap()
-                .ready(*request_id, model.clone()),
-            Event::ModelUnloaded { .. } => self.models.lock().unwrap().unloaded(),
-            Event::Error { request_id, .. } => {
-                self.models.lock().unwrap().request_failed(*request_id)
-            }
-            _ => {}
-        }
         let Some(id) = event.request_id() else {
             return true;
         };
@@ -474,8 +469,9 @@ impl Shared {
             if state.closed.is_some() {
                 return false;
             }
-            let sender = state.pending.get(&id).map(|pending| pending.sender.clone());
+            let sender = state.pending.get(&id).cloned();
             if sender.is_some() && terminal {
+                self.models.lock().unwrap().settle(id, Some(&event));
                 state.pending.remove(&id);
             }
             sender
@@ -502,6 +498,8 @@ impl Shared {
 
 struct ClientHandle {
     writer: Mutex<Option<Box<dyn CommandWriter>>>,
+    // Separate from writer so the supervisor can time out a full pipe.
+    writing_since: Mutex<Option<Instant>>,
     ids: RequestIdSource,
     deadlines: RequestDeadlines,
     shared: Arc<Shared>,
@@ -602,6 +600,7 @@ impl SpeechClient {
         Ok(Self {
             inner: Arc::new(ClientHandle {
                 writer: Mutex::new(Some(Box::new(writer))),
+                writing_since: Mutex::new(None),
                 ids,
                 deadlines,
                 shared,
@@ -672,56 +671,61 @@ impl SpeechClient {
         self.inner.ids.allocate()
     }
 
-    fn register(
+    fn write(
         &self,
-        id: RequestId,
-        session: Option<u64>,
-    ) -> Result<Receiver<Delivery>, ClientError> {
-        self.inner.shared.register(id, session)
-    }
-
-    fn write_command(&self, command: &Command) -> Result<(), ClientError> {
-        let result = {
-            let mut writer = self.inner.writer.lock().unwrap();
-            match writer.as_mut() {
-                Some(writer) => writer.write_command(command),
-                None => Err(TransportError::Disconnected),
-            }
-        };
-        result.map_err(|error| self.fail_write(error))
-    }
-
-    fn write_audio(
-        &self,
-        request_id: RequestId,
-        sequence: u32,
-        samples: &[i16],
+        audio: Option<&AudioSession>,
+        send: impl FnOnce(&mut dyn CommandWriter) -> Result<(), TransportError>,
     ) -> Result<(), ClientError> {
         let result = {
             let mut writer = self.inner.writer.lock().unwrap();
-            match writer.as_mut() {
-                Some(writer) => writer.write_audio(request_id, sequence, samples),
-                None => Err(TransportError::Disconnected),
+            if let Some(error) = self.closed_error() {
+                writer.take();
+                return Err(error);
             }
+            // Serialize the cancellation check with the actual write. Once
+            // Cancel is on the wire no later PCM or EndAudio may follow it.
+            if let Some(audio) = audio {
+                let state = self.inner.shared.state.lock().unwrap();
+                audio.check_cancelled()?;
+                // Never send more PCM or legalize a premature final by
+                // sending EndAudio after the reader queued a terminal event.
+                if !state.pending.contains_key(&audio.request_id) {
+                    return Err(ClientError::RequestFinished);
+                }
+            }
+            let writer = writer.as_mut().ok_or(ClientError::Disconnected)?;
+            *self.inner.writing_since.lock().unwrap() = Some(Instant::now());
+            let result = send(writer.as_mut());
+            *self.inner.writing_since.lock().unwrap() = None;
+            result
         };
-        result.map_err(|error| self.fail_write(error))
+        if let Err(error) = result {
+            let error = map_transport_error(error);
+            self.close_connection(error.clone());
+            return Err(error);
+        }
+        if let Some(error) = self.closed_error() {
+            self.close_connection(error);
+        }
+        Ok(())
     }
 
-    fn fail_write(&self, error: TransportError) -> ClientError {
-        let error = map_transport_error(error);
-        self.close_connection(error.clone());
-        error
+    fn write_command(&self, command: &Command) -> Result<(), ClientError> {
+        self.write(None, |writer| {
+            self.inner.shared.models.lock().unwrap().record(command);
+            writer.write_command(command)
+        })
     }
 
     fn close_connection(&self, error: ClientError) {
-        let writer = {
-            let mut writer = self.inner.writer.lock().unwrap();
-            writer.take()
-        };
-        // Drop outside the lock so a pipe close never blocks other callers
-        // waiting to observe the closed connection.
-        drop(writer);
+        // A frozen child can fill stdin and block the writer. Never wait for
+        // that lock before allowing the supervisor to kill and reap it.
         self.inner.shared.close(error);
+        if let Ok(mut writer) = self.inner.writer.try_lock() {
+            let pipe = writer.take();
+            drop(writer);
+            drop(pipe);
+        }
     }
 
     fn send_request(
@@ -732,7 +736,7 @@ impl SpeechClient {
         let id = self.allocate_id()?;
         let command = build(id);
         command.validate().map_err(ClientError::Protocol)?;
-        let receiver = self.register(id, None)?;
+        let receiver = self.inner.shared.register(id, None)?;
         if let Err(error) = self.write_command(&command) {
             self.inner.shared.abandon(id);
             return Err(error);
@@ -753,40 +757,12 @@ impl SpeechClient {
         model: ModelSpec,
         unload_after_minutes: Option<u16>,
     ) -> Result<Request, ClientError> {
-        let id = self.allocate_id()?;
-        let command = Command::LoadModel {
-            request_id: id,
-            model: model.clone(),
-            unload_after_minutes,
-        };
-        command.validate().map_err(ClientError::Protocol)?;
-        // Track the request before writing it so a fast `model_ready` or
-        // failure reply cannot race ahead of this bookkeeping.
-        self.inner
-            .shared
-            .models
-            .lock()
-            .unwrap()
-            .record_load(id, model, unload_after_minutes);
-        let receiver = match self.register(id, None) {
-            Ok(receiver) => receiver,
-            Err(error) => {
-                self.inner.shared.models.lock().unwrap().request_failed(id);
-                return Err(error);
+        self.send_request(self.inner.deadlines.model_load, |request_id| {
+            Command::LoadModel {
+                request_id,
+                model,
+                unload_after_minutes,
             }
-        };
-        if let Err(error) = self.write_command(&command) {
-            self.inner.shared.abandon(id);
-            self.inner.shared.models.lock().unwrap().request_failed(id);
-            return Err(error);
-        }
-        Ok(Request {
-            request_id: id,
-            receiver,
-            shared: self.inner.shared.clone(),
-            client: self.clone(),
-            deadline: deadline_after(self.inner.deadlines.model_load),
-            finished: AtomicBool::new(false),
         })
     }
 
@@ -823,14 +799,15 @@ impl SpeechClient {
             options,
         };
         command.validate().map_err(ClientError::Protocol)?;
-        let receiver = self.register(id, Some(session_id))?;
-        if let Err(error) = self.write_command(&command) {
-            self.inner.shared.abandon(id);
-            return Err(error);
-        }
-        Ok(AudioSession {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let receiver = self
+            .inner
+            .shared
+            .register(id, Some((session_id, cancelled.clone())))?;
+        let audio = AudioSession {
             request_id: id,
             session_id,
+            cancelled,
             receiver,
             shared: self.inner.shared.clone(),
             client: self.clone(),
@@ -840,7 +817,9 @@ impl SpeechClient {
             ended: false,
             terminal: false,
             last_preview_sequence: 0,
-        })
+        };
+        self.write(Some(&audio), |writer| writer.write_command(&command))?;
+        Ok(audio)
     }
 
     /// Transcribe one complete recording through the normal ordered audio
@@ -902,12 +881,16 @@ impl SpeechClient {
         let abandoned = self.inner.shared.abandon_session(session_id);
         let count = abandoned.len();
         for (request_id, sender) in &abandoned {
+            let Some(sender) = sender else { continue };
             let _ = sender.send(Delivery::Error(ClientError::Cancelled {
                 request_id: *request_id,
             }));
         }
         let mut failure = None;
-        for (request_id, _) in abandoned {
+        for (request_id, sender) in abandoned {
+            if sender.is_none() {
+                continue;
+            }
             if let Err(error) = self.cancel(request_id)
                 && failure.is_none()
             {
@@ -1097,6 +1080,7 @@ impl Drop for Request {
 pub struct AudioSession {
     request_id: RequestId,
     session_id: u64,
+    cancelled: Arc<AtomicBool>,
     receiver: Receiver<Delivery>,
     shared: Arc<Shared>,
     client: SpeechClient,
@@ -1109,6 +1093,15 @@ pub struct AudioSession {
 }
 
 impl AudioSession {
+    fn check_cancelled(&self) -> Result<(), ClientError> {
+        if self.cancelled.load(Ordering::Acquire) {
+            return Err(ClientError::Cancelled {
+                request_id: self.request_id,
+            });
+        }
+        Ok(())
+    }
+
     pub fn request_id(&self) -> RequestId {
         self.request_id
     }
@@ -1165,6 +1158,7 @@ impl AudioSession {
 
     /// Send the next ordered PCM chunk. The sequence starts at one.
     pub fn send_audio(&mut self, samples: &[i16]) -> Result<u32, ClientError> {
+        self.check_cancelled()?;
         if !self.accepted {
             return Err(ClientError::Protocol(ProtocolError::UnexpectedMessage {
                 expected: "audio_accepted",
@@ -1181,8 +1175,9 @@ impl AudioSession {
         if sequence > MAX_AUDIO_CHUNKS {
             return Err(ClientError::Protocol(ProtocolError::InvalidAudioSequence));
         }
-        self.client
-            .write_audio(self.request_id, sequence, samples)?;
+        self.client.write(Some(self), |writer| {
+            writer.write_audio(self.request_id, sequence, samples)
+        })?;
         self.next_sequence = sequence
             .checked_add(1)
             .ok_or(ClientError::Protocol(ProtocolError::InvalidAudioSequence))?;
@@ -1193,6 +1188,7 @@ impl AudioSession {
     /// sends no audio frames; callers still need [`AudioSession::end_audio`] to
     /// provide the explicit end marker. Returns the number of chunks sent.
     pub fn send_recording(&mut self, samples: &[i16]) -> Result<u32, ClientError> {
+        self.check_cancelled()?;
         if !self.accepted {
             return Err(ClientError::Protocol(ProtocolError::UnexpectedMessage {
                 expected: "audio_accepted",
@@ -1226,6 +1222,7 @@ impl AudioSession {
     /// End the chunk stream with the last sent sequence, or zero for an empty
     /// recording.
     pub fn end_audio(&mut self) -> Result<(), ClientError> {
+        self.check_cancelled()?;
         if !self.accepted {
             return Err(ClientError::Protocol(ProtocolError::UnexpectedMessage {
                 expected: "audio_accepted",
@@ -1241,7 +1238,8 @@ impl AudioSession {
             last_sequence,
         };
         command.validate().map_err(ClientError::Protocol)?;
-        self.client.write_command(&command)?;
+        self.client
+            .write(Some(self), |writer| writer.write_command(&command))?;
         self.ended = true;
         Ok(())
     }
@@ -1267,6 +1265,7 @@ impl AudioSession {
         if self.terminal {
             return Err(ClientError::RequestFinished);
         }
+        self.check_cancelled()?;
         let delivery = match remaining_until(deadline) {
             Some(wait) => self
                 .receiver
@@ -1283,6 +1282,17 @@ impl AudioSession {
                 return Err(ClientError::Timeout);
             }
         };
+        if matches!(&delivery, Delivery::Event(event) if event.is_terminal())
+            || matches!(&delivery, Delivery::Error(_))
+        {
+            self.shared
+                .state
+                .lock()
+                .unwrap()
+                .audio
+                .remove(&self.request_id);
+        }
+        self.check_cancelled()?;
         match delivery {
             Delivery::Event(event) => self.accept_event(event),
             Delivery::Error(error) => {
@@ -1303,6 +1313,13 @@ impl AudioSession {
     /// strictly increasing sequence numbers and a terminal event ends the
     /// session so no later event can be consumed as a second final.
     fn accept_event(&mut self, event: Event) -> Result<Event, ClientError> {
+        if matches!(event, Event::Final { .. }) && !self.ended {
+            self.terminal = true;
+            return Err(ClientError::Protocol(ProtocolError::UnexpectedMessage {
+                expected: "end_audio",
+                received: "final",
+            }));
+        }
         if let Event::Partial { sequence, .. } = &event
             && *sequence <= self.last_preview_sequence
         {

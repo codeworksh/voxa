@@ -69,7 +69,7 @@ pub enum WorkerFailureKind {
     Exited,
     /// The protocol connection closed while the process was still running.
     Disconnected,
-    /// A readiness probe exceeded its deadline without a response.
+    /// A readiness probe or a pipe write exceeded its deadline.
     TimedOut,
     /// The worker reported that it was shutting down.
     WorkerShutdown,
@@ -846,11 +846,19 @@ fn watchdog_loop(
             break classify_client_error(error);
         }
         let now = Instant::now();
+        // A blocked write never reaches the response wait. Pending work
+        // suppresses pings, so monitor the pipe independently of inference.
+        let writing_since = *client.inner.writing_since.lock().unwrap();
+        if writing_since
+            .is_some_and(|start| now.saturating_duration_since(start) >= client.deadlines().request)
+        {
+            break WorkerFailureKind::TimedOut;
+        }
         if now >= next_ping {
             // Measure concurrency before registering our own probe so an
             // active model load or transcription is not mistaken for a hung
             // worker just because its request has not completed yet.
-            if client.pending_requests() > 0 {
+            if writing_since.is_some() || client.pending_requests() > 0 {
                 // Active work may block the command loop in a backend call.
                 // Skip the probe so the watchdog does not queue extra pings
                 // behind it; the request deadlines and pipe EOF still apply.

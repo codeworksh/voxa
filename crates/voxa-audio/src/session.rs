@@ -15,7 +15,7 @@ use std::{
     fmt,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -139,17 +139,14 @@ impl From<CaptureError> for SessionError {
 
 /// One active recording's frame stream.
 ///
-/// The recorder owns the capture thread and releases the input when the
-/// session stops or is cancelled. This handle only consumes frames and reports
-/// loss, so dropping it never leaves the microphone open; call
-/// [`AudioRecorder::stop`], [`AudioRecorder::cancel`] or
-/// [`AudioRecorder::shutdown`] for that. After the recorder releases the
-/// session, reads drain anything already queued and then return
-/// [`SessionError::Ended`].
+/// The recorder owns the capture thread. Stop preserves buffered frames.
+/// Cancellation and shutdown invalidate this handle, including queued frames.
+/// Dropping the handle alone does not release the recorder's input.
 pub struct Recording {
     session: RecordingId,
     frames: CaptureReceiver,
     overflowed: Arc<AtomicU64>,
+    cancelled: Arc<AtomicBool>,
 }
 
 impl Recording {
@@ -160,22 +157,18 @@ impl Recording {
 
     /// Wait for the next frame. A closed stream reports [`SessionError::Ended`].
     pub fn recv(&self) -> Result<CaptureFrame, SessionError> {
-        self.frames.recv().map_err(|error| self.map_error(error))
+        self.read(self.frames.recv())
     }
 
     /// Wait for the next frame for at most `timeout`.
     pub fn recv_timeout(&self, timeout: Duration) -> Result<CaptureFrame, SessionError> {
-        self.frames
-            .recv_timeout(timeout)
-            .map_err(|error| self.map_error(error))
+        self.read(self.frames.recv_timeout(timeout))
     }
 
     /// Read a queued frame without waiting. `Ok(None)` means the queue is
     /// empty; [`SessionError::Ended`] means the stream has closed.
     pub fn try_recv(&self) -> Result<Option<CaptureFrame>, SessionError> {
-        self.frames
-            .try_recv_status()
-            .map_err(|error| self.map_error(error))
+        self.read(self.frames.try_recv_status())
     }
 
     /// Discard frames that are already queued. Call this after cancelling when
@@ -188,6 +181,17 @@ impl Recording {
     /// The counter remains readable after the session ends.
     pub fn overflowed(&self) -> u64 {
         self.overflowed.load(Ordering::Relaxed)
+    }
+
+    // Check after receiving so a read that was already blocked when the
+    // recorder cancelled cannot return a frame queued during teardown.
+    fn read<T>(&self, result: Result<T, CaptureError>) -> Result<T, SessionError> {
+        if self.cancelled.load(Ordering::Acquire) {
+            return Err(SessionError::Ended {
+                session: self.session,
+            });
+        }
+        result.map_err(|error| self.map_error(error))
     }
 
     fn map_error(&self, error: CaptureError) -> SessionError {
@@ -214,6 +218,7 @@ impl fmt::Debug for Recording {
 struct ActiveRecording {
     session: RecordingId,
     capture: CaptureSession,
+    cancelled: Arc<AtomicBool>,
 }
 
 /// Main-process owner of one microphone backend and at most one recording.
@@ -322,11 +327,17 @@ impl<B: MicrophoneCapture> AudioRecorder<B> {
             start_capture_selected(permissions, &mut self.backend, selection, self.config, sink)?;
         let session = RecordingId(next);
         self.last_session = next;
-        self.active = Some(ActiveRecording { session, capture });
+        let cancelled = Arc::new(AtomicBool::new(false));
+        self.active = Some(ActiveRecording {
+            session,
+            capture,
+            cancelled: cancelled.clone(),
+        });
         Ok(Recording {
             session,
             frames,
             overflowed,
+            cancelled,
         })
     }
 
@@ -334,13 +345,13 @@ impl<B: MicrophoneCapture> AudioRecorder<B> {
     /// return to [`RecorderState::Idle`]. Frames already queued remain readable
     /// through the handle until it is dropped.
     pub fn stop(&mut self, session: RecordingId) -> Result<(), SessionError> {
-        self.release(session)
+        self.release(session, false)
     }
 
     /// Cancel the named recording and release the input. The caller must
     /// discard its handle; queued audio must not be transcribed or delivered.
     pub fn cancel(&mut self, session: RecordingId) -> Result<(), SessionError> {
-        self.release(session)
+        self.release(session, true)
     }
 
     /// Reap an active recording whose capture thread has ended on its own,
@@ -361,13 +372,17 @@ impl<B: MicrophoneCapture> AudioRecorder<B> {
     /// when the caller may no longer track the session. Returns the released ID.
     pub fn shutdown(&mut self) -> Option<RecordingId> {
         let active = self.active.take()?;
+        active.cancelled.store(true, Ordering::Release);
         active.capture.stop();
         Some(active.session)
     }
 
-    fn release(&mut self, session: RecordingId) -> Result<(), SessionError> {
+    fn release(&mut self, session: RecordingId, cancel: bool) -> Result<(), SessionError> {
         match self.active.take() {
             Some(active) if active.session == session => {
+                if cancel {
+                    active.cancelled.store(true, Ordering::Release);
+                }
                 active.capture.stop();
                 Ok(())
             }

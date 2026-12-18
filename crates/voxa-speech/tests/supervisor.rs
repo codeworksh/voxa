@@ -937,3 +937,64 @@ fn unresponsive_worker_is_detected_by_health_ping_timeout() {
     wait_dead(next_pid);
     let _ = std::fs::remove_file(&count_file);
 }
+
+#[cfg(unix)]
+#[test]
+fn stalled_pcm_write_recovers_even_with_a_pending_session() {
+    let mut supervisor = crash_restart_supervisor().with_request_deadlines(
+        voxa_speech_client::RequestDeadlines::default()
+            .with_request_timeout(Duration::from_millis(300)),
+    );
+    supervisor.start().unwrap();
+    let pid = supervisor.child_id().unwrap();
+    let client = supervisor.client().unwrap();
+    client
+        .load_model(parakeet(), None)
+        .unwrap()
+        .wait_timeout(LIMIT)
+        .unwrap();
+    let mut audio = client
+        .begin_audio(parakeet(), 42, RecognitionOptions::default())
+        .unwrap();
+    audio.wait_accepted_timeout(LIMIT).unwrap();
+    assert!(
+        Command::new("/bin/kill")
+            .args(["-STOP", &pid.to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(wait_for(|| process_stopped(pid)));
+
+    // Fill the frozen child's stdin. There is no receiver wait to expire
+    // while the producer is still inside a blocking write.
+    let producer = thread::spawn(move || {
+        let chunk = vec![0; voxa_speech_protocol::MAX_CHUNK_SAMPLES as usize];
+        for _ in 0..32 {
+            audio.send_audio(&chunk)?;
+        }
+        Ok::<_, voxa_speech_client::ClientError>(())
+    });
+    let recovered = wait_for(|| {
+        supervisor.is_ready()
+            && supervisor.child_id().is_some_and(|new| new != pid)
+            && supervisor.loaded_model() == Some(parakeet())
+    });
+    if !recovered {
+        if let Some(done) = supervisor.request_stop() {
+            let _ = done.recv_timeout(LIMIT);
+        }
+        panic!("worker did not recover from a full input pipe");
+    }
+    wait_dead(pid);
+    assert!(producer.join().unwrap().is_err());
+    assert_eq!(
+        supervisor.last_failure(),
+        Some(voxa_speech_client::WorkerFailureKind::TimedOut)
+    );
+    supervisor
+        .request_stop()
+        .unwrap()
+        .recv_timeout(LIMIT)
+        .unwrap();
+}
