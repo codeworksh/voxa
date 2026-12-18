@@ -1,7 +1,7 @@
 use crate::process::ChildProcessService;
 use gpui::{
-    App, Application, Bounds, Context, FocusHandle, KeyBinding, Window, WindowBounds,
-    WindowOptions, actions, div, prelude::*, px, rgb, size,
+    App, Application, Bounds, KeyBinding, WindowBounds, WindowOptions, actions, prelude::*, px,
+    size,
 };
 use std::{
     cell::RefCell,
@@ -11,51 +11,21 @@ use std::{
 };
 use voxa_core::{ApplicationLifecycle, ReopenAction, lifecycle::Services};
 
-actions!(voxa, [CloseWindow, Quit]);
+use crate::navigation::{self, Dashboard};
 
-struct PrototypeWindow(FocusHandle);
-
-impl Render for PrototypeWindow {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .track_focus(&self.0)
-            .on_action(|_: &CloseWindow, window, _| window.remove_window())
-            .size_full()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap_3()
-            .bg(rgb(0x15212c))
-            .text_color(rgb(0xf5fafb))
-            .child(div().text_3xl().child("Voxa"))
-            .child(
-                div()
-                    .text_color(rgb(0x87e2ce))
-                    .child("Window lifecycle prototype"),
-            )
-            .child(
-                div()
-                    .text_sm()
-                    .child("⌘W to close   ·   Dock icon to reopen   ·   ⌘Q to quit"),
-            )
-    }
-}
+actions!(voxa, [Quit]);
 
 fn open(cx: &mut App) {
-    let bounds = Bounds::centered(None, size(px(520.), px(300.)), cx);
+    let bounds = Bounds::centered(None, size(px(740.), px(570.)), cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
+        window_min_size: Some(size(px(620.), px(530.))),
         ..Default::default()
     };
     if cx
         .open_window(options, |window, cx| {
             window.set_window_title("Voxa");
-            cx.new(|cx| {
-                let focus = cx.focus_handle();
-                focus.focus(window);
-                PrototypeWindow(focus)
-            })
+            cx.new(|cx| Dashboard::new(window, cx))
         })
         .is_err()
     {
@@ -97,10 +67,8 @@ pub fn run() -> ExitCode {
     let owner = lifecycle.clone();
     app.on_reopen(move |cx| reopen(cx, &owner));
     app.run(move |cx| {
-        cx.bind_keys([
-            KeyBinding::new("cmd-w", CloseWindow, None),
-            KeyBinding::new("cmd-q", Quit, None),
-        ]);
+        navigation::bind_keys(cx);
+        cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
         cx.on_action(|_: &Quit, cx| cx.quit());
         let owner = lifecycle.clone();
         cx.on_window_closed(move |cx| {
