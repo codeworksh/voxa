@@ -46,7 +46,7 @@ fn valid_length(kind: u8, len: usize) -> bool {
     }
 }
 
-fn read_header(reader: &mut impl Read) -> io::Result<Option<(u8, usize)>> {
+fn read_header(reader: &mut impl Read, allowed: &[u8]) -> io::Result<Option<(u8, usize)>> {
     let mut kind = [0];
     loop {
         match reader.read(&mut kind) {
@@ -55,6 +55,10 @@ fn read_header(reader: &mut impl Read) -> io::Result<Option<(u8, usize)>> {
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
         }
+    }
+    // A peer that sent an impossible tag may never send a length.
+    if !allowed.contains(&kind[0]) {
+        return Err(invalid());
     }
     let mut size = [0; 4];
     reader.read_exact(&mut size)?;
@@ -79,10 +83,9 @@ fn read_control<T>(
     reader: &mut impl Read,
     decode: fn(&[u8]) -> Result<T, protocol::ProtocolError>,
 ) -> io::Result<Option<T>> {
-    match read_header(reader)? {
+    match read_header(reader, &[JSON])? {
         None => Ok(None),
-        Some((JSON, len)) => read_json(reader, len, decode).map(Some),
-        _ => Err(invalid()),
+        Some((_, len)) => read_json(reader, len, decode).map(Some),
     }
 }
 
@@ -99,7 +102,7 @@ pub fn read_event(reader: &mut impl Read) -> io::Result<Option<Event>> {
 }
 
 pub fn read_input(reader: &mut impl Read) -> io::Result<Option<Input>> {
-    let Some((kind, len)) = read_header(reader)? else {
+    let Some((kind, len)) = read_header(reader, &[JSON, PCM])? else {
         return Ok(None);
     };
     if kind == JSON {

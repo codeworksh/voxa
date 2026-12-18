@@ -129,3 +129,57 @@ fn writes_flush_before_waiting_for_a_response() {
     ));
     assert!(wire.is_empty());
 }
+
+#[test]
+fn impossible_kinds_fail_before_waiting_for_a_length() {
+    // The peer may be waiting for our reply with the pipe still open.
+    assert_eq!(
+        read_input(&mut &[0xff][..]).err().unwrap().kind(),
+        ErrorKind::InvalidData
+    );
+    assert_eq!(
+        read_event(&mut &[2][..]).unwrap_err().kind(),
+        ErrorKind::InvalidData
+    );
+    assert_eq!(
+        read_client_hello(&mut &[2][..]).err().unwrap().kind(),
+        ErrorKind::InvalidData
+    );
+    assert_eq!(
+        read_worker_hello(&mut &[2][..]).err().unwrap().kind(),
+        ErrorKind::InvalidData
+    );
+}
+
+#[test]
+fn control_limit_applies_to_responses_including_escaped_text() {
+    use voxa_speech_protocol::{Event, MAX_TEXT_UTF16};
+    let event = Event::Partial {
+        request_id: RequestId::FIRST,
+        sequence: 1,
+        text: "\0".repeat(MAX_TEXT_UTF16),
+    };
+    let mut frame = Vec::new();
+    write_event(&mut frame, &event).unwrap();
+    let mut input = Bytes(&frame);
+    assert_eq!(read_event(&mut input).unwrap(), Some(event));
+    assert!(read_event(&mut input).unwrap().is_none());
+    assert_eq!(
+        read_event(&mut &frame[..frame.len() - 1])
+            .unwrap_err()
+            .kind(),
+        ErrorKind::UnexpectedEof
+    );
+
+    let mut header = vec![1];
+    header.extend((MAX_CONTROL_BYTES as u32).to_le_bytes());
+    assert_eq!(
+        read_event(&mut header.as_slice()).unwrap_err().kind(),
+        ErrorKind::UnexpectedEof
+    );
+    header[1..].copy_from_slice(&(MAX_CONTROL_BYTES as u32 + 1).to_le_bytes());
+    assert_eq!(
+        read_event(&mut header.as_slice()).unwrap_err().kind(),
+        ErrorKind::InvalidData
+    );
+}
