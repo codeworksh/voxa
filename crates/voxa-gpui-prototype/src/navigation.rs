@@ -82,7 +82,10 @@ impl Dashboard {
         cx.notify();
     }
 
-    fn toggle(&mut self, index: usize, cx: &mut Context<Self>) {
+    fn toggle(&mut self, page: usize, index: usize, cx: &mut Context<Self>) {
+        if self.active != page {
+            return;
+        }
         let field = &mut self.pages[self.active].fields[index];
         field.checked = !field.checked;
         cx.notify();
@@ -91,7 +94,8 @@ impl Dashboard {
 
 impl Render for Dashboard {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let page = &self.pages[self.active];
+        let active = self.active;
+        let page = &self.pages[active];
         let sidebar = div()
             .flex()
             .flex_col()
@@ -153,7 +157,22 @@ impl Render for Dashboard {
                     .focus(|style| style.border_color(rgb(0x87e2ce)))
                     .child(field.label)
                     .child(if field.checked { "On" } else { "Off" })
-                    .on_click(cx.listener(move |this, _, _, cx| this.toggle(i, cx)))
+                    // GPUI synthesizes a keyboard click on release, even if focus
+                    // moved to another page during the press. Act once on key down.
+                    .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, _, cx| {
+                        let key = &event.keystroke;
+                        if !event.is_held
+                            && !key.modifiers.modified()
+                            && matches!(key.key.as_str(), "space" | "enter")
+                        {
+                            this.toggle(active, i, cx);
+                        }
+                    }))
+                    .on_click(cx.listener(move |this, event, _, cx| {
+                        if matches!(event, gpui::ClickEvent::Mouse(_)) {
+                            this.toggle(active, i, cx);
+                        }
+                    }))
             }));
         div()
             .size_full()
@@ -203,7 +222,7 @@ mod tests {
     fn sidebar_and_shortcuts_restore_each_pages_focused_draft(cx: &mut TestAppContext) {
         cx.update(bind_keys);
         let (dashboard, cx) = cx.add_window_view(Dashboard::new);
-        cx.simulate_keystrokes("cmd-, tab");
+        cx.simulate_keystrokes("cmd-,");
         let login = cx.debug_bounds("Launch at login").unwrap().center();
         cx.simulate_click(login, Default::default());
         let recording = cx.debug_bounds("Recording").unwrap().center();
@@ -228,5 +247,46 @@ mod tests {
             assert!(fields[0].checked);
             assert!(!fields[1].checked);
         });
+    }
+
+    #[gpui::test]
+    fn releasing_space_after_navigation_does_not_edit_the_destination(cx: &mut TestAppContext) {
+        cx.update(bind_keys);
+        let (dashboard, cx) = cx.add_window_view(Dashboard::new);
+        cx.simulate_keystrokes("cmd-, space cmd-8");
+        cx.simulate_event(gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke::parse("space").unwrap(),
+        });
+        cx.update(|window, cx| {
+            let view = dashboard.read(cx);
+            let field = &view.pages[view.active].fields[0];
+            assert_eq!(field.label, "Mute playback");
+            assert!(field.focus.is_focused(window));
+            assert!(!field.checked);
+        });
+    }
+
+    #[gpui::test]
+    fn keyboard_edits_once_and_restores_reverse_tab_focus(cx: &mut TestAppContext) {
+        cx.update(bind_keys);
+        let (dashboard, cx) = cx.add_window_view(Dashboard::new);
+        cx.simulate_keystrokes("cmd-8 tab shift-tab");
+        for key in ["space", "enter"] {
+            let keystroke = gpui::Keystroke::parse(key).unwrap();
+            cx.simulate_keystrokes(key);
+            cx.simulate_event(gpui::KeyDownEvent {
+                keystroke: keystroke.clone(),
+                is_held: true,
+            });
+            cx.simulate_event(gpui::KeyUpEvent { keystroke });
+            cx.simulate_keystrokes("cmd-, cmd-8");
+            cx.update(|window, cx| {
+                let view = dashboard.read(cx);
+                let fields = &view.pages[view.active].fields;
+                assert!(fields[0].focus.is_focused(window));
+                assert_eq!(fields[0].checked, key == "space");
+                assert!(!fields[1].checked);
+            });
+        }
     }
 }
