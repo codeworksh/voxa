@@ -2,7 +2,7 @@
 
 This is the migration target for [#37](https://github.com/codeworksh/voxa/issues/37). The [current implementation](../README.md#implementation) runs inference on a Rust thread in the macOS app. The crate names below describe intended responsibilities. Introduce them as each implementation moves into the workspace.
 
-The workspace currently includes `voxa-core`, `voxa-platform`, three OS paste adapters, the transport-independent `voxa-speech-protocol` contract and a minimal `voxa-speech` binary that only handles `--version` and rejects other invocations. The worker binary is not wired to the protocol or an engine yet. `voxa-core` holds the platform-independent `AppState` for recording, worker readiness, model selection and typed errors, with monotonic nonreusable session IDs and stale-result rejection. The state owner applies typed commands with `AppState::apply_command` and filters service notifications with `AppState::accept_event` before publishing them. Only the active finalizing session can complete. Preview events carry increasing sequence numbers and never trigger delivery. The legacy desktop still uses its own event loop.
+The workspace currently includes `voxa-core`, `voxa-platform`, three OS paste adapters, the transport-independent `voxa-speech-protocol` contract, its `voxa-speech-transport` pipe codec and a minimal `voxa-speech` binary that only handles `--version` and rejects other invocations. The worker binary is not wired to the protocol or an engine yet. `voxa-core` holds the platform-independent `AppState` for recording, worker readiness, model selection and typed errors, with monotonic nonreusable session IDs and stale-result rejection. The state owner applies typed commands with `AppState::apply_command` and filters service notifications with `AppState::accept_event` before publishing them. Only the active finalizing session can complete. Preview events carry increasing sequence numbers and never trigger delivery. The legacy desktop still uses its own event loop.
 
 ## Runtime flow
 
@@ -35,6 +35,17 @@ Arrows show messages and data. The desktop app owns a dictation from the first s
 ### Speech IPC protocol
 
 The [protocol crate](../crates/voxa-speech-protocol/src/lib.rs) uses Serde for tagged JSON control records. The supervisor sends `client_hello` first. The worker replies with `worker_hello` and its supported range. Both must agree on version 1 before sending commands. On mismatch, report the offered and supported versions and close the connection.
+
+The [transport](../crates/voxa-speech-transport/src/lib.rs) shares one framing implementation between the future supervisor and worker. Use dedicated blocking readers and one writer per pipe. Send commands and audio to worker stdin and read events from stdout. Flush every frame and send diagnostics only to stderr. The codec validates individual records. Callers own handshake order, request lifetimes and sequence continuity.
+
+Each frame starts with a one-byte kind and a little-endian u32 payload byte count excluding the five-byte header. Reject unknown kinds and invalid lengths before allocating.
+
+| Kind | Payload |
+| --- | --- |
+| 1 | One UTF-8 JSON hello, command or event, 1–131072 bytes |
+| 2 | Little-endian nonzero u64 request ID, little-endian u32 sequence from 1 through 1000000, then 1–65536 signed little-endian i16 samples |
+
+EOF between frames means the peer disconnected. Treat a partial header or payload, malformed record or failed write as fatal to the connection. Never scan for another header in arbitrary PCM.
 
 Allocate a fresh nonzero request ID for each model operation, ping or transcription attempt. Keep the allocator across worker restarts. Wait for `model_ready` before `begin_audio`, then for `audio_accepted` before sending binary mono 16 kHz signed little-endian i16 PCM. Number chunks from one and correlate each acknowledgement by request ID and sequence. End the stream with `end_audio` and the last sequence. A cancel command references the same attempt. Discard abandoned IDs immediately, including any late final result.
 
@@ -126,8 +137,9 @@ Here `A → B` means A may import B. The table lists allowed direct dependencies
 | `voxa-core` | `voxa-platform` for platform contracts |
 | `voxa-platform-macos`, `voxa-platform-windows`, `voxa-platform-linux` | `voxa-platform` |
 | `voxa-audio` | `voxa-core`, `voxa-platform` |
-| `voxa-speech-client` | `voxa-core`, `voxa-speech-protocol` |
-| `voxa-speech` (worker binary) | `voxa-speech-protocol`, `voxa-speech-engine` |
+| `voxa-speech-client` | `voxa-core`, `voxa-speech-protocol`, `voxa-speech-transport` |
+| `voxa-speech-transport` | `voxa-speech-protocol` |
+| `voxa-speech` (worker binary) | `voxa-speech-protocol`, `voxa-speech-transport`, `voxa-speech-engine` |
 | `voxa-speech-engine` | None. Keep inference backends on the worker side. |
 | `voxa-platform`, `voxa-speech-protocol` | None. Keep platform contracts and wire types independent. |
 

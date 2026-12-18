@@ -1,0 +1,11 @@
+[package]
+name = "voxa-speech-transport"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+voxa-speech-protocol.workspace = true
+
+[[test]]
+name = "pipes"
+harness = false

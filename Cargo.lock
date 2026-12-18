@@ -6006,6 +6006,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "voxa-speech-transport"
+version = "0.1.0"
+dependencies = [
+ "voxa-speech-protocol",
+]
+
+[[package]]
 name = "vswhom"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

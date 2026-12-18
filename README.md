@@ -301,4 +301,4 @@ target/debug/voxa-speech --version
 python3 tests/executables.py
 ```
 
-The worker currently only reports its version and exits nonzero for unsupported invocations; speech IPC is not implemented yet. The versioned wire contract and its round-trip fixtures are implemented in `crates/voxa-speech-protocol` and can be checked with `cargo test --locked -p voxa-speech-protocol`.
+The standalone worker still supports only `--version`. Run `cargo test --locked -p voxa-speech-protocol -p voxa-speech-transport` to verify the wire contract and bounded framing. A test child exchanges JSON and binary PCM over real pipes without opening a microphone or loading a model.

@@ -8,11 +8,13 @@ members = [
     "crates/voxa-platform-linux",
     "crates/voxa-speech",
     "crates/voxa-speech-protocol",
+    "crates/voxa-speech-transport",
 ]
 default-members = ["."]
 resolver = "3"
 
 [workspace.dependencies]
+voxa-speech-protocol = { path = "crates/voxa-speech-protocol" }
 voxa-platform = { path = "crates/voxa-platform" }
 voxa-platform-macos = { path = "crates/voxa-platform-macos" }
 anyhow = "1"
