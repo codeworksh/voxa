@@ -1,16 +1,18 @@
 //! Exercise the real worker executable over OS pipes with the deterministic
 //! mock engine. No microphone, model files or network are involved.
 
+mod common;
+use common::handshaken_worker;
 use std::{
     io::{BufReader, Write},
-    process::{Child, ChildStdin, ChildStdout, Command as Process, Stdio},
+    process::{Command as Process, Stdio},
     thread,
     time::Duration,
 };
 #[cfg(unix)]
 use voxa_speech_client::{ClientError, PipeReader, PipeWriter, SpeechClient};
 use voxa_speech_protocol::{
-    AudioFormat, ClientHello, Command, Event, Handshake, LanguageHint, ModelPath, ModelSpec,
+    AudioFormat, ClientHello, Command, Event, Handshake, LanguageHint, ModelSpec,
     RecognitionOptions, RequestId,
 };
 use voxa_speech_transport::{
@@ -32,24 +34,6 @@ fn id(value: u64) -> RequestId {
 
 fn parakeet() -> ModelSpec {
     ModelSpec::ParakeetUnifiedEnglish
-}
-
-fn handshaken_worker() -> (Child, ChildStdin, BufReader<ChildStdout>) {
-    let mut child = worker()
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut stdin = child.stdin.take().unwrap();
-    let mut stdout = BufReader::new(child.stdout.take().unwrap());
-    let hello = ClientHello::new("integration").unwrap();
-    write_client_hello(&mut stdin, &hello).unwrap();
-    let reply = read_worker_hello(&mut stdout).unwrap().unwrap();
-    let mut handshake = Handshake::new();
-    handshake.offer_client_hello(hello).unwrap();
-    assert_eq!(handshake.accept_worker_hello(reply), Ok(1));
-    (child, stdin, stdout)
 }
 
 #[cfg(unix)]
@@ -498,36 +482,6 @@ fn executable_version_and_unsupported_arguments_do_not_open_protocol() {
             "voxa-speech: unsupported invocation\nusage: voxa-speech [--version]\n"
         );
     }
-}
-
-#[test]
-fn executable_exits_on_broken_output_pipe_without_leaking_command() {
-    thread::spawn(|| {
-        thread::sleep(Duration::from_secs(15));
-        timeout();
-    });
-    let (child, mut stdin, stdout) = handshaken_worker();
-    drop(stdout);
-    let private = "/private/secret/model.gguf";
-    write_command(
-        &mut stdin,
-        &Command::LoadModel {
-            request_id: id(1),
-            model: ModelSpec::CustomGguf {
-                path: ModelPath::new(private).unwrap(),
-            },
-            unload_after_minutes: None,
-        },
-    )
-    .unwrap();
-    stdin.flush().unwrap();
-    drop(stdin);
-    let output = child.wait_with_output().unwrap();
-    assert_eq!(output.status.code(), Some(1), "{output:?}");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.starts_with("voxa-speech: "), "{stderr:?}");
-    assert!(!stderr.contains("private"), "{stderr:?}");
-    assert!(!stderr.contains("secret"), "{stderr:?}");
 }
 
 #[test]
