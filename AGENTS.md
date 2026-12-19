@@ -66,7 +66,8 @@ Target Apple Silicon and Intel Macs, Windows, and Linux with X11 and Wayland. Ch
 | Output and cleanup | [output.h](src/output.h), [transform.rs](src/transform.rs), [tagger](src/tagger/mod.rs), [Cleanup.swift](src/Cleanup.swift) |
 | Portable workflow, vocabulary and formatting | [workflow.rs](crates/voxa-core/src/workflow.rs), [workflow tests](crates/voxa-core/tests/workflow.rs) |
 | Meetings and external clients | [meeting.rs](src/meeting.rs), [meeting_audio.h](src/meeting_audio.h), [integrations.rs](src/integrations.rs) |
-| Native build and app bundle | [Cargo.toml](Cargo.toml), [build.rs](build.rs), [build.sh](build.sh), [Info.plist](Info.plist) |
+| Native build and app bundle | `VOXA_SIGNING_IDENTITY=- ./build.sh --locked` and `python3 tests/packaging.py target/debug/Voxa.app`; cross-build with `--target x86_64-apple-darwin` and check `target/x86_64-apple-darwin/debug/Voxa.app` |
+| Native build and app bundle sources | [Cargo.toml](Cargo.toml), [build.rs](build.rs), [build.sh](build.sh), [Info.plist](Info.plist), [packaging.py](tests/packaging.py) |
 | Speech IPC contract and fixtures | [protocol](crates/voxa-speech-protocol/src/lib.rs), [tests](crates/voxa-speech-protocol/tests/protocol.rs) |
 | Speech pipe framing and disconnect tests | [transport](crates/voxa-speech-transport/src/lib.rs), [pipe tests](crates/voxa-speech-transport/tests/pipes.rs) |
 | Speech client and mock transport tests | [client](crates/voxa-speech-client/src/lib.rs), [tests](crates/voxa-speech-client/tests/mock_transport.rs) |
