@@ -1,0 +1,465 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Optional release version (defaults to workspace Cargo.toml version)'
+        required: false
+        default: ''
+        type: string
+      dry_run:
+        description: 'Validate build, checksum, and signing gates without publishing a GitHub Release'
+        required: false
+        default: true
+        type: boolean
+      allow_unsigned_dry_run:
+        description: 'Dry-run only: allow unsigned/ad-hoc macOS and Windows artifacts when signing secrets are absent'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  preflight:
+    name: Preflight version and release gates
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+      dry_run: ${{ steps.mode.outputs.dry_run }}
+      allow_unsigned_dry_run: ${{ steps.mode.outputs.allow_unsigned_dry_run }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Determine release mode
+        id: mode
+        shell: bash
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            dry_run="${{ inputs.dry_run }}"
+            allow_unsigned="${{ inputs.allow_unsigned_dry_run }}"
+          else
+            dry_run="false"
+            allow_unsigned="false"
+          fi
+          if [[ "$allow_unsigned" == "true" && "$dry_run" != "true" ]]; then
+            echo "allow_unsigned_dry_run may only be enabled when dry_run is true." >&2
+            exit 1
+          fi
+          echo "dry_run=$dry_run" >> "$GITHUB_OUTPUT"
+          echo "allow_unsigned_dry_run=$allow_unsigned" >> "$GITHUB_OUTPUT"
+
+      - name: Verify version parity across manifests
+        id: version
+        shell: bash
+        run: |
+          expected=""
+          if [[ "${{ github.event_name }}" == "push" ]]; then
+            expected="${GITHUB_REF_NAME}"
+          elif [[ -n "${{ inputs.version }}" ]]; then
+            expected="${{ inputs.version }}"
+          fi
+          if [[ -n "$expected" ]]; then
+            ver=$(python3 packaging/release/verify_release.py check-version --expected-version "$expected")
+          else
+            ver=$(python3 packaging/release/verify_release.py check-version)
+          fi
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+          echo "tag=v$ver" >> "$GITHUB_OUTPUT"
+          echo "Verified workspace version: $ver (tag v$ver)"
+
+      - name: Run dependency and release automation self-tests
+        shell: bash
+        run: |
+          python3 tests/dependencies.py
+          python3 tests/release_automation.py
+
+  build-macos:
+    name: Build macOS (${{ matrix.target_id }})
+    needs: [preflight]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target_id: macos-arm64
+            arch: arm64
+            rust_target: aarch64-apple-darwin
+            runner: macos-15
+          - target_id: macos-x86_64
+            arch: x86_64
+            rust_target: x86_64-apple-darwin
+            runner: macos-15-intel
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - name: Configure signing certificate
+        id: signing
+        shell: bash
+        env:
+          MACOS_CERT_P12_B64: ${{ secrets.MACOS_CERT_P12_B64 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          MACOS_SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
+          DRY_RUN: ${{ needs.preflight.outputs.dry_run }}
+          ALLOW_UNSIGNED: ${{ needs.preflight.outputs.allow_unsigned_dry_run }}
+        run: |
+          if [[ -n "$MACOS_CERT_P12_B64" && -n "$MACOS_CERT_PASSWORD" && -n "$MACOS_SIGNING_IDENTITY" ]]; then
+            keychain="$RUNNER_TEMP/voxa-signing.keychain-db"
+            keychain_pw="$(uuidgen)"
+            cert_path="$RUNNER_TEMP/developer-id.p12"
+            printf '%s' "$MACOS_CERT_P12_B64" | base64 --decode > "$cert_path"
+            security create-keychain -p "$keychain_pw" "$keychain"
+            security set-keychain-settings -lut 21600 "$keychain"
+            security unlock-keychain -p "$keychain_pw" "$keychain"
+            security import "$cert_path" -P "$MACOS_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$keychain"
+            security set-key-partition-list -S apple-tool:,apple: -k "$keychain_pw" "$keychain"
+            security list-keychain -d user -s "$keychain" login.keychain-db
+            rm -f "$cert_path"
+            echo "VOXA_SIGNING_IDENTITY=$MACOS_SIGNING_IDENTITY" >> "$GITHUB_ENV"
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+          elif [[ "$DRY_RUN" == "true" && "$ALLOW_UNSIGNED" == "true" ]]; then
+            echo "VOXA_SIGNING_IDENTITY=-" >> "$GITHUB_ENV"
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "Missing macOS Developer ID signing secrets (MACOS_CERT_P12_B64, MACOS_CERT_PASSWORD, MACOS_SIGNING_IDENTITY)." >&2
+            exit 1
+          fi
+
+      - name: Build version-matched Voxa.app and voxa-speech
+        shell: bash
+        run: |
+          ./build.sh --release --locked --target "${{ matrix.rust_target }}"
+
+      - name: Verify macOS bundle layout and signatures
+        shell: bash
+        run: |
+          bundle="target/${{ matrix.rust_target }}/release/Voxa.app"
+          python3 tests/packaging.py "$bundle" --arch "${{ matrix.arch }}"
+          python3 tests/macos_signing.py "$bundle" --require-bundle
+
+      - name: Notarize, archive, and attest macOS artifact
+        shell: bash
+        env:
+          VOXA_NOTARY_KEY_B64: ${{ secrets.VOXA_NOTARY_KEY_B64 }}
+          VOXA_NOTARY_KEY_ID: ${{ secrets.VOXA_NOTARY_KEY_ID }}
+          VOXA_NOTARY_ISSUER_ID: ${{ secrets.VOXA_NOTARY_ISSUER_ID }}
+          RELEASE_VERSION: ${{ needs.preflight.outputs.version }}
+          SIGNED: ${{ steps.signing.outputs.signed }}
+        run: |
+          bundle="target/${{ matrix.rust_target }}/release/Voxa.app"
+          out_dir="dist/${{ matrix.target_id }}"
+          mkdir -p "$out_dir"
+          artifact="$out_dir/Voxa-${RELEASE_VERSION}-${{ matrix.target_id }}.zip"
+
+          if [[ "$SIGNED" == "true" ]]; then
+            if [[ -z "$VOXA_NOTARY_KEY_B64" || -z "$VOXA_NOTARY_KEY_ID" || -z "$VOXA_NOTARY_ISSUER_ID" ]]; then
+              echo "Missing App Store Connect notarization secrets." >&2
+              exit 1
+            fi
+            key_path="$RUNNER_TEMP/notary-key.p8"
+            printf '%s' "$VOXA_NOTARY_KEY_B64" | base64 --decode > "$key_path"
+            chmod 600 "$key_path"
+            VOXA_NOTARY_KEY_PATH="$key_path" packaging/macos/notarize.sh "$bundle"
+            rm -f "$key_path"
+            ditto -c -k --keepParent "$bundle" "$artifact"
+            authority=$(codesign -dvv "$bundle" 2>&1 | sed -n 's/^Authority=\(Developer ID Application:.*\)$/\1/p' | head -n 1)
+            python3 packaging/release/verify_release.py attest \
+              --target "${{ matrix.target_id }}" \
+              --artifact "$artifact" \
+              --version "$RELEASE_VERSION" \
+              --signing-status signed \
+              --signing-method developer-id \
+              --authority "$authority" \
+              --hardened-runtime \
+              --timestamped \
+              --notarized \
+              --stapled \
+              --gatekeeper-accepted \
+              --worker-signed
+          else
+            ditto -c -k --keepParent "$bundle" "$artifact"
+            python3 packaging/release/verify_release.py attest \
+              --target "${{ matrix.target_id }}" \
+              --artifact "$artifact" \
+              --version "$RELEASE_VERSION" \
+              --signing-status signed \
+              --signing-method adhoc \
+              --hardened-runtime \
+              --worker-signed
+          fi
+
+      - name: Upload macOS staged artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target_id }}
+          path: dist/${{ matrix.target_id }}/*
+          if-no-files-found: error
+
+  build-windows:
+    name: Build Windows (windows-x64)
+    needs: [preflight]
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Install WiX v4 CLI
+        shell: pwsh
+        run: dotnet tool install --global wix --version 4.0.5
+
+      - name: Build worker, package MSI, and attest Windows artifact
+        shell: pwsh
+        env:
+          WINDOWS_CERT_PFX_B64: ${{ secrets.WINDOWS_CERT_PFX_B64 }}
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+          RELEASE_VERSION: ${{ needs.preflight.outputs.version }}
+          DRY_RUN: ${{ needs.preflight.outputs.dry_run }}
+          ALLOW_UNSIGNED: ${{ needs.preflight.outputs.allow_unsigned_dry_run }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $outDir = "dist\windows-x64"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          $msiPath = Join-Path $outDir "Voxa-$env:RELEASE_VERSION-x64.msi"
+
+          $signThumbprint = ""
+          if (-not [string]::IsNullOrWhiteSpace($env:WINDOWS_CERT_PFX_B64) -and -not [string]::IsNullOrWhiteSpace($env:WINDOWS_CERT_PASSWORD)) {
+            $pfxPath = Join-Path $env:RUNNER_TEMP "voxa-win.pfx"
+            [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WINDOWS_CERT_PFX_B64))
+            $secPw = ConvertTo-SecureString -String $env:WINDOWS_CERT_PASSWORD -Force -AsPlainText
+            $cert = Import-PfxCertificate -FilePath $pfxPath -CertStoreLocation Cert:\CurrentUser\My -Password $secPw
+            Remove-Item -Force $pfxPath
+            $signThumbprint = $cert.Thumbprint
+          } elseif (-not ($env:DRY_RUN -eq "true" -and $env:ALLOW_UNSIGNED -eq "true")) {
+            throw "Missing Windows Authenticode signing secrets (WINDOWS_CERT_PFX_B64, WINDOWS_CERT_PASSWORD)."
+          }
+
+          cargo build --locked --release --target x86_64-pc-windows-msvc -p voxa-speech --features parakeet,whisper
+          $workerExe = "target\x86_64-pc-windows-msvc\release\voxa-speech.exe"
+          $appExe = "target\x86_64-pc-windows-msvc\release\voxa.exe"
+          if (-not (Test-Path $appExe)) {
+            throw "Expected Windows desktop executable at $appExe."
+          }
+
+          $pkgArgs = @(
+            "-Arch", "x64",
+            "-SpeechBackend", "cpu",
+            "-AppExe", $appExe,
+            "-WorkerExe", $workerExe,
+            "-OutputMsi", $msiPath
+          )
+          if (-not [string]::IsNullOrWhiteSpace($signThumbprint)) {
+            $pkgArgs += @("-SignThumbprint", $signThumbprint)
+          }
+          & .\packaging\windows\package.ps1 @pkgArgs
+
+          if (-not [string]::IsNullOrWhiteSpace($signThumbprint)) {
+            python packaging\release\verify_release.py attest `
+              --target windows-x64 `
+              --artifact $msiPath `
+              --version $env:RELEASE_VERSION `
+              --signing-status signed `
+              --signing-method authenticode `
+              --timestamped `
+              --worker-signed
+          } else {
+            python packaging\release\verify_release.py attest `
+              --target windows-x64 `
+              --artifact $msiPath `
+              --version $env:RELEASE_VERSION `
+              --signing-status unsigned `
+              --signing-method none
+          }
+
+      - name: Upload Windows staged artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-x64
+          path: dist/windows-x64/*
+          if-no-files-found: error
+
+  build-linux:
+    name: Build Linux (${{ matrix.target_id }})
+    needs: [preflight]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target_id: linux-x86_64
+            arch: x86_64
+            rust_target: x86_64-unknown-linux-gnu
+            runner: ubuntu-latest
+          - target_id: linux-aarch64
+            arch: aarch64
+            rust_target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - name: Build worker, package tarball, and attest Linux artifact
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.preflight.outputs.version }}
+        run: |
+          export SOURCE_DATE_EPOCH=$(git log -1 --pretty=%ct)
+          out_dir="dist/${{ matrix.target_id }}"
+          mkdir -p "$out_dir"
+
+          cargo build --locked --release --target "${{ matrix.rust_target }}" -p voxa-speech --features parakeet,whisper
+          worker_bin="target/${{ matrix.rust_target }}/release/voxa-speech"
+          app_bin="target/${{ matrix.rust_target }}/release/voxa"
+          if [[ ! -f "$app_bin" ]]; then
+            echo "Expected Linux desktop executable at $app_bin." >&2
+            exit 1
+          fi
+
+          packaging/linux/package.sh \
+            --app-bin "$app_bin" \
+            --worker-bin "$worker_bin" \
+            --arch "${{ matrix.arch }}" \
+            --output-dir "$out_dir"
+
+          artifact="$out_dir/voxa-${RELEASE_VERSION}-linux-${{ matrix.arch }}.tar.gz"
+          python3 packaging/release/verify_release.py attest \
+            --target "${{ matrix.target_id }}" \
+            --artifact "$artifact" \
+            --version "$RELEASE_VERSION" \
+            --signing-status unsigned \
+            --signing-method none
+
+      - name: Upload Linux staged artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target_id }}
+          path: dist/${{ matrix.target_id }}/*
+          if-no-files-found: error
+
+  stage-and-verify:
+    name: Verify staged artifacts and generate SHA256SUMS
+    needs: [preflight, build-macos, build-windows, build-linux]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Download all target artifacts into flat stage
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: dist/staged
+          merge-multiple: true
+
+      - name: Verify completeness, checksums, and signing attestations
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.preflight.outputs.version }}
+          DRY_RUN: ${{ needs.preflight.outputs.dry_run }}
+          ALLOW_UNSIGNED: ${{ needs.preflight.outputs.allow_unsigned_dry_run }}
+        run: |
+          args=(
+            packaging/release/verify_release.py
+            verify
+            --stage-dir dist/staged
+            --output-dir dist/release
+            --expected-version "$RELEASE_VERSION"
+          )
+          if [[ "$DRY_RUN" == "true" ]]; then
+            args+=(--dry-run)
+            if [[ "$ALLOW_UNSIGNED" == "true" ]]; then
+              args+=(--allow-unsigned-targets "macos-arm64,macos-x86_64,windows-x64")
+            fi
+          fi
+          python3 "${args[@]}"
+          cp dist/release/SHA256SUMS dist/staged/SHA256SUMS
+          cp dist/release/release-manifest.json dist/staged/release-manifest.json
+
+      - name: Upload verified release bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-verified-${{ needs.preflight.outputs.version }}
+          path: |
+            dist/staged/*
+          if-no-files-found: error
+
+  publish-draft:
+    name: Publish staged draft GitHub Release
+    needs: [preflight, stage-and-verify]
+    if: ${{ needs.preflight.outputs.dry_run != 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Download verified release bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: release-verified-${{ needs.preflight.outputs.version }}
+          path: dist/staged
+
+      - name: Re-verify staged artifacts before publication
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.preflight.outputs.version }}
+        run: |
+          python3 packaging/release/verify_release.py verify \
+            --stage-dir dist/staged \
+            --expected-version "$RELEASE_VERSION"
+
+      - name: Create staged draft GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.preflight.outputs.tag }}
+          RELEASE_VERSION: ${{ needs.preflight.outputs.version }}
+        run: |
+          gh release create "$RELEASE_TAG" \
+            --draft \
+            --title "Voxa $RELEASE_VERSION" \
+            --generate-notes \
+            dist/staged/Voxa-*.zip \
+            dist/staged/Voxa-*.zip.sha256 \
+            dist/staged/Voxa-*.msi \
+            dist/staged/Voxa-*.msi.sha256 \
+            dist/staged/voxa-*.tar.gz \
+            dist/staged/voxa-*.tar.gz.sha256 \
+            dist/staged/SHA256SUMS \
+            dist/staged/release-manifest.json
