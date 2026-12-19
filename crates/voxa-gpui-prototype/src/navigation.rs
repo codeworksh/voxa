@@ -24,9 +24,11 @@ use gpui::{
     App, Context, Entity, FocusHandle, KeyBinding, MouseButton, Subscription, Window, actions, div,
     prelude::*, px,
 };
+use std::{cell::RefCell, rc::Rc};
 use voxa_core::{
     AppCommand, ModelSelection, RecordingState, WorkerReadiness, snapshot::UiSnapshot,
 };
+use voxa_platform::{SystemIntegration, Unavailable};
 
 // Match the View and application menus in src/mac.m. The prototype owns
 // disposable form drafts only, with no connection to live preferences.
@@ -57,6 +59,46 @@ const OUTPUT_INDEX: usize = 9;
 const SETTINGS_INDEX: usize = 11;
 const HISTORY_INDEX: usize = 12;
 const COMPONENTS_INDEX: usize = SECTIONS.len() - 1;
+
+/// Host-injected system integration actions that views cannot own directly.
+#[derive(Clone)]
+pub struct SystemActions {
+    handlers: Rc<SystemHandlers>,
+}
+
+type SetLaunchAtLoginFn = Rc<RefCell<Box<dyn FnMut(bool) -> Result<(), Unavailable>>>>;
+type ReadLaunchAtLoginFn = Rc<RefCell<Box<dyn FnMut() -> Result<bool, Unavailable>>>>;
+
+struct SystemHandlers {
+    launch_at_login: SetLaunchAtLoginFn,
+    read_launch_at_login: ReadLaunchAtLoginFn,
+}
+
+impl SystemActions {
+    /// Wrap a platform [`SystemIntegration`] adapter for the dashboard views.
+    pub fn from_platform<P: SystemIntegration + 'static>(platform: Rc<RefCell<P>>) -> Self {
+        let writer = platform.clone();
+        let reader = platform;
+        Self {
+            handlers: Rc::new(SystemHandlers {
+                launch_at_login: Rc::new(RefCell::new(Box::new(move |enabled| {
+                    writer.borrow_mut().set_launch_at_login(enabled)
+                }))),
+                read_launch_at_login: Rc::new(RefCell::new(Box::new(move || {
+                    reader.borrow().launch_at_login()
+                }))),
+            }),
+        }
+    }
+
+    pub fn set_launch_at_login(&self, enabled: bool) -> Result<(), Unavailable> {
+        (self.handlers.launch_at_login.borrow_mut())(enabled)
+    }
+
+    pub fn launch_at_login(&self) -> Result<bool, Unavailable> {
+        (self.handlers.read_launch_at_login.borrow_mut())()
+    }
+}
 
 fn key_label(key: &str) -> String {
     if let Some(rest) = key.strip_prefix("shift-") {
@@ -153,24 +195,18 @@ pub struct Dashboard {
     dialog_confirm_focus: FocusHandle,
     dialog_cancel_focus: FocusHandle,
     theme: Theme,
+    launch_at_login_sync: Option<SystemActions>,
     _appearance_subscription: Subscription,
     _focus_subscriptions: Vec<Subscription>,
     _subscription: Option<BridgeSubscription>,
 }
 
 impl Dashboard {
+    #[cfg(test)]
     pub fn new(bridge: AppBridge, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        #[cfg(test)]
         let store = PreferencesStore::memory();
-        #[cfg(not(test))]
-        let store = PreferencesStore::default_user_store().unwrap_or_else(PreferencesStore::memory);
-        Self::new_with_preferences(
-            bridge,
-            store,
-            GeneralCapabilities::prototype_default(),
-            window,
-            cx,
-        )
+        let capabilities = GeneralCapabilities::prototype_default();
+        Self::new_with_preferences(bridge, store, capabilities, window, cx)
     }
 
     pub fn new_with_preferences(
@@ -508,10 +544,27 @@ impl Dashboard {
             dialog_confirm_focus,
             dialog_cancel_focus,
             theme,
+            launch_at_login_sync: None,
             _appearance_subscription: appearance_subscription,
             _focus_subscriptions: focus_subscriptions,
             _subscription: Some(subscription),
         }
+    }
+
+    /// Wire explicit login registration and sync the persisted preference from
+    /// the OS state. Called once by the host after constructing the dashboard.
+    pub fn attach_system_actions(&mut self, actions: SystemActions, cx: &mut Context<Self>) {
+        let writer = actions.clone();
+        self.preferences.update(cx, |view, _| {
+            view.set_on_launch_at_login_change(move |enabled, _, _| {
+                writer.set_launch_at_login(enabled)
+            });
+        });
+        if let Ok(enabled) = actions.launch_at_login() {
+            self.preferences
+                .update(cx, |view, cx| view.set_launch_at_login_enabled(enabled, cx));
+        }
+        self.launch_at_login_sync = Some(actions);
     }
 
     #[cfg(test)]

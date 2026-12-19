@@ -468,6 +468,7 @@ fn headless_session_probes_neither_backend_and_returns_fallbacks() {
             Capability::PermissionSettings,
             Fallback::OpenSystemSettingsManually,
         ),
+        (Capability::SystemTray, Fallback::OpenFromDock),
         (Capability::LaunchAtLogin, Fallback::LaunchManually),
         (Capability::Microphone, Fallback::ImportAudioFile),
         (Capability::PlaybackVolume, Fallback::AdjustPlaybackManually),

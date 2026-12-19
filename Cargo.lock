@@ -6065,8 +6065,11 @@ dependencies = [
 name = "voxa-gpui-prototype"
 version = "0.1.0"
 dependencies = [
+ "async-channel 2.5.0",
  "gpui",
  "voxa-core",
+ "voxa-platform",
+ "voxa-platform-macos",
 ]
 
 [[package]]

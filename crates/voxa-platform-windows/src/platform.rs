@@ -5,9 +5,10 @@
 //! prompting or caching authorization decisions.
 
 use crate::capabilities::{
-    CapabilityStatus, SessionSnapshot, capability_report, desktop, evaluate_authorization,
+    ALL_CAPABILITIES, CapabilityStatus, SessionSnapshot, desktop, evaluate_authorization,
     evaluate_capability, insertion_facility,
 };
+use crate::launch_at_login::{LaunchAtLogin, RegistryOps};
 use voxa_platform::{
     Authorization, Capability, Clipboard, Permission, Permissions, Platform, Restoration, Shortcut,
     Shortcuts, SystemIntegration, Unavailable, insertion::InsertionFacility, permissions::Desktop,
@@ -62,29 +63,43 @@ pub struct WindowsClipboardLease {
 }
 
 /// Windows platform adapter implementing [`voxa_platform::Platform`].
-pub struct WindowsPlatform<P = LiveWindowsProbe> {
+pub struct WindowsPlatform<P = LiveWindowsProbe, L: crate::launch_at_login::LaunchOps = RegistryOps>
+{
     probe: P,
+    launch: LaunchAtLogin<L>,
 }
 
-impl WindowsPlatform<LiveWindowsProbe> {
+impl WindowsPlatform<LiveWindowsProbe, RegistryOps> {
     /// Construct a Windows platform adapter backed by the live OS probe.
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             probe: LiveWindowsProbe,
+            launch: LaunchAtLogin::default(),
         }
     }
 }
 
-impl Default for WindowsPlatform<LiveWindowsProbe> {
+impl Default for WindowsPlatform<LiveWindowsProbe, RegistryOps> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<P: SessionProbe> WindowsPlatform<P> {
+impl<P: SessionProbe> WindowsPlatform<P, RegistryOps> {
     /// Construct a Windows platform adapter with an injected passive probe.
-    pub const fn with_probe(probe: P) -> Self {
-        Self { probe }
+    pub fn with_probe(probe: P) -> Self {
+        Self {
+            probe,
+            launch: LaunchAtLogin::default(),
+        }
+    }
+}
+
+impl<P: SessionProbe, L: crate::launch_at_login::LaunchOps> WindowsPlatform<P, L> {
+    /// Construct a Windows platform adapter with injected probe and login
+    /// registration operations for deterministic tests.
+    pub const fn with_probe_and_launch(probe: P, launch: LaunchAtLogin<L>) -> Self {
+        Self { probe, launch }
     }
 
     /// Active desktop environment (`Desktop::Windows`).
@@ -104,17 +119,32 @@ impl<P: SessionProbe> WindowsPlatform<P> {
 
     /// Report availability and fallback actions for every platform capability.
     pub fn capability_report(&self) -> Vec<CapabilityStatus> {
-        capability_report(&self.probe.snapshot())
+        ALL_CAPABILITIES
+            .iter()
+            .copied()
+            .map(|capability| {
+                let availability = self.probe(capability);
+                CapabilityStatus {
+                    capability,
+                    availability,
+                    fallback: availability.err().map(|reason| capability.fallback(reason)),
+                }
+            })
+            .collect()
     }
 }
 
-impl<P: SessionProbe> Platform for WindowsPlatform<P> {
+impl<P: SessionProbe, L: crate::launch_at_login::LaunchOps> Platform for WindowsPlatform<P, L> {
     fn probe(&self, capability: Capability) -> Result<(), Unavailable> {
+        if capability == Capability::LaunchAtLogin {
+            // Passive query only: registry access failures fail closed.
+            return self.launch.is_enabled().map(|_| ());
+        }
         evaluate_capability(&self.probe.snapshot(), capability)
     }
 }
 
-impl<P: SessionProbe> Permissions for WindowsPlatform<P> {
+impl<P: SessionProbe, L: crate::launch_at_login::LaunchOps> Permissions for WindowsPlatform<P, L> {
     fn authorization(&self, permission: Permission) -> Result<Authorization, Unavailable> {
         evaluate_authorization(&self.probe.snapshot(), permission)
     }
@@ -128,7 +158,7 @@ impl<P: SessionProbe> Permissions for WindowsPlatform<P> {
     }
 }
 
-impl<P: SessionProbe> Shortcuts for WindowsPlatform<P> {
+impl<P: SessionProbe, L: crate::launch_at_login::LaunchOps> Shortcuts for WindowsPlatform<P, L> {
     type Registration = WindowsShortcutRegistration;
 
     fn register(&mut self, _action: Shortcut) -> Result<Self::Registration, Unavailable> {
@@ -136,7 +166,7 @@ impl<P: SessionProbe> Shortcuts for WindowsPlatform<P> {
     }
 }
 
-impl<P: SessionProbe> Clipboard for WindowsPlatform<P> {
+impl<P: SessionProbe, L: crate::launch_at_login::LaunchOps> Clipboard for WindowsPlatform<P, L> {
     type Lease = WindowsClipboardLease;
 
     fn copy(&mut self, _text: &str) -> Result<(), Unavailable> {
@@ -156,12 +186,18 @@ impl<P: SessionProbe> Clipboard for WindowsPlatform<P> {
     }
 }
 
-impl<P: SessionProbe> SystemIntegration for WindowsPlatform<P> {
+impl<P: SessionProbe, L: crate::launch_at_login::LaunchOps> SystemIntegration
+    for WindowsPlatform<P, L>
+{
     fn open_permission_settings(&mut self, _permission: Permission) -> Result<(), Unavailable> {
         Err(Unavailable::Unsupported)
     }
 
-    fn set_launch_at_login(&mut self, _enabled: bool) -> Result<(), Unavailable> {
-        Err(Unavailable::Unsupported)
+    fn launch_at_login(&self) -> Result<bool, Unavailable> {
+        self.launch.is_enabled()
+    }
+
+    fn set_launch_at_login(&mut self, enabled: bool) -> Result<(), Unavailable> {
+        self.launch.set_enabled(enabled)
     }
 }

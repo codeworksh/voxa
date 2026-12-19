@@ -15,6 +15,7 @@ impl Platform for Mock {
         match capability {
             Capability::GlobalShortcuts
             | Capability::LaunchAtLogin
+            | Capability::SystemTray
             | Capability::PermissionSettings => Err(Unavailable::Unsupported),
             Capability::LocalClipboardLease if !self.local_only => Err(Unavailable::Unsupported),
             Capability::Microphone if !self.authorized => {
@@ -121,6 +122,7 @@ fn unavailable_services_offer_manual_actions_without_side_effects() {
         (Capability::GlobalShortcuts, Fallback::UseAppControls),
         (Capability::TextInsertion, Fallback::SelectTextManually),
         (Capability::LaunchAtLogin, Fallback::LaunchManually),
+        (Capability::SystemTray, Fallback::OpenFromDock),
         (
             Capability::PermissionSettings,
             Fallback::OpenSystemSettingsManually,

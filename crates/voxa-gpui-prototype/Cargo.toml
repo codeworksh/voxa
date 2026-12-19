@@ -5,10 +5,13 @@ edition = "2024"
 publish = false
 
 [dependencies]
+async-channel = { workspace = true }
 voxa-core = { workspace = true }
+voxa-platform = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 gpui = { workspace = true }
+voxa-platform-macos = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }

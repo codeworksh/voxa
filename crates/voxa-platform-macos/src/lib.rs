@@ -12,6 +12,7 @@ mod objc;
 pub mod platform;
 pub mod playback;
 pub mod shortcuts;
+pub mod tray;
 
 pub use clipboard::{MacOsClipboard, MacOsClipboardLease};
 pub use lifecycle::{
@@ -24,6 +25,7 @@ pub use shortcuts::{
     LiveCarbonOps, MacOsCarbonEventHandler, MacOsShortcutBackend, MacOsShortcutManager,
     macos_key_code, macos_modifiers,
 };
+pub use tray::{MacOsTray, MacOsTrayHandle};
 
 use std::ffi::c_void;
 use std::ptr::NonNull;

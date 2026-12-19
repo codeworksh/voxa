@@ -6,6 +6,7 @@
 //! session probing) are gated behind `#[cfg(target_os = "windows")]`.
 
 pub mod capabilities;
+pub mod launch_at_login;
 pub mod lifecycle;
 pub mod messages;
 #[cfg(target_os = "windows")]
@@ -19,6 +20,7 @@ pub use capabilities::{
     ALL_CAPABILITIES, CapabilityStatus, SessionSnapshot, capability_report, desktop,
     evaluate_authorization, evaluate_capability, insertion_facility,
 };
+pub use launch_at_login::{LaunchAtLogin, LaunchOps, RegistryOps};
 pub use lifecycle::{LifecycleEvent, LifecyclePhase, LifecycleRouter, ShutdownReason};
 pub use messages::{MessageDisposition, RawMessage, WindowMessage, decode_message};
 #[cfg(target_os = "windows")]

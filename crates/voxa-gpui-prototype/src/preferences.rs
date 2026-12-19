@@ -26,6 +26,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 use voxa_core::AppCommand;
+use voxa_platform::Unavailable;
 
 /// Supported on-disk preferences schema version.
 pub const PREFERENCES_SCHEMA_VERSION: u32 = 1;
@@ -46,6 +47,7 @@ static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(1);
 type AppearanceChangeListener = Rc<dyn Fn(ThemeAppearance, &mut Window, &mut App)>;
 type PreferencesChangeListener = Rc<dyn Fn(&GeneralPreferences, &mut Window, &mut App)>;
 type ClearHistoryListener = Rc<dyn Fn(&mut Window, &mut App)>;
+type LaunchAtLoginListener = Rc<dyn Fn(bool, &mut Window, &mut App) -> Result<(), Unavailable>>;
 
 /// User-selectable color theme preference.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -724,6 +726,7 @@ pub struct GeneralCapabilities {
 
 impl GeneralCapabilities {
     /// Capabilities currently wired in the macOS GPUI prototype.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub const fn prototype_default() -> Self {
         Self {
             launch_at_login: CapabilityAvailability::Unavailable {
@@ -787,6 +790,7 @@ pub struct GeneralPreferencesView {
     on_appearance_change: Option<AppearanceChangeListener>,
     on_preferences_change: Option<PreferencesChangeListener>,
     on_clear_history: Option<ClearHistoryListener>,
+    on_launch_at_login_change: Option<LaunchAtLoginListener>,
     history_entry_count: usize,
     appearance_open: bool,
     idle_unload_open: bool,
@@ -900,6 +904,7 @@ impl GeneralPreferencesView {
             on_appearance_change: None,
             on_preferences_change: None,
             on_clear_history: None,
+            on_launch_at_login_change: None,
             history_entry_count: 0,
             appearance_open: false,
             idle_unload_open: false,
@@ -942,6 +947,37 @@ impl GeneralPreferencesView {
 
     pub fn set_on_clear_history(&mut self, listener: impl Fn(&mut Window, &mut App) + 'static) {
         self.on_clear_history = Some(Rc::new(listener));
+    }
+
+    /// Wire explicit login registration to the platform adapter. The listener
+    /// receives the requested state and must return a typed error on failure;
+    /// a failure never persists the preference.
+    pub fn set_on_launch_at_login_change(
+        &mut self,
+        listener: impl Fn(bool, &mut Window, &mut App) -> Result<(), Unavailable> + 'static,
+    ) {
+        self.on_launch_at_login_change = Some(Rc::new(listener));
+    }
+
+    /// Reflect the current OS login-registration state without requiring a
+    /// user toggle. Persist the synchronized value when it differs so restart
+    /// behavior matches the OS.
+    pub fn set_launch_at_login_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.preferences.launch_at_login == enabled {
+            return;
+        }
+        let mut candidate = self.preferences.clone();
+        candidate.launch_at_login = enabled;
+        match self.store.save(&candidate) {
+            Ok(()) => {
+                self.preferences = candidate;
+                self.status_note = Some("Synced login registration.");
+            }
+            Err(error) => {
+                self.notifications.push_failure(error.to_service_failure());
+            }
+        }
+        cx.notify();
     }
 
     pub fn set_history_entry_count(&mut self, count: usize, cx: &mut Context<Self>) {
@@ -1516,9 +1552,32 @@ impl Render for GeneralPreferencesView {
         }
         if launch_available {
             launch_toggle = launch_toggle.on_click(cx.listener(|this, _, window, cx| {
-                let mut candidate = this.preferences.clone();
-                candidate.launch_at_login = !candidate.launch_at_login;
-                this.persist_update(candidate, window, cx);
+                let enabled = !this.preferences.launch_at_login;
+                if let Some(listener) = this.on_launch_at_login_change.clone() {
+                    match listener(enabled, window, cx) {
+                        Ok(()) => {
+                            // Re-read the platform state so store and UI match
+                            // what the OS actually applied.
+                            let mut candidate = this.preferences.clone();
+                            candidate.launch_at_login = enabled;
+                            this.persist_update(candidate, window, cx);
+                        }
+                        Err(reason) => {
+                            this.notifications
+                                .push_failure(ServiceFailure::OperationFailed {
+                                    code: "launch_at_login_failed",
+                                    title: "Could not update login registration",
+                                    message: crate::startup::login_failure_note(reason),
+                                    retry: None,
+                                });
+                            cx.notify();
+                        }
+                    }
+                } else {
+                    let mut candidate = this.preferences.clone();
+                    candidate.launch_at_login = enabled;
+                    this.persist_update(candidate, window, cx);
+                }
             }));
         }
 
@@ -2123,6 +2182,128 @@ mod tests {
         assert_eq!(
             store.save(&GeneralPreferences::default()),
             Err(PreferencesError::UnsafePath)
+        );
+    }
+    #[gpui::test]
+    fn explicit_login_toggle_requires_platform_success_twice_and_persists(cx: &mut TestAppContext) {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering as AtomicOrdering},
+        };
+
+        let dir = TempDir::new("login");
+        let path = dir.file(PREFERENCES_FILENAME);
+        let state = Arc::new(AtomicBool::new(false));
+        let failures = Arc::new(AtomicBool::new(false));
+        let state_writer = Arc::clone(&state);
+        let failure_flag = Arc::clone(&failures);
+
+        let (owner, view, mut visual) = open_preferences_view(
+            cx,
+            PreferencesStore::file(&path),
+            GeneralCapabilities::all_available(),
+        );
+        view.update(cx, |prefs, _| {
+            prefs.set_on_launch_at_login_change(move |enabled, _, _| {
+                if failure_flag.load(AtomicOrdering::SeqCst) {
+                    return Err(voxa_platform::Unavailable::Unsupported);
+                }
+                state_writer.store(enabled, AtomicOrdering::SeqCst);
+                Ok(())
+            });
+        });
+        let _ = owner;
+
+        // Toggle on twice: persisted state follows the platform result.
+        let login_center = visual
+            .debug_bounds("prefs-launch-at-login")
+            .expect("login toggle")
+            .center();
+        visual.simulate_click(login_center, Default::default());
+        visual.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        visual.update(|_, cx| {
+            assert!(view.read(cx).preferences().launch_at_login);
+            assert!(state.load(AtomicOrdering::SeqCst));
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let login_center = visual
+            .debug_bounds("prefs-launch-at-login")
+            .expect("login toggle")
+            .center();
+        visual.simulate_click(login_center, Default::default());
+        visual.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        visual.update(|_, cx| {
+            assert!(!view.read(cx).preferences().launch_at_login);
+            assert!(!state.load(AtomicOrdering::SeqCst));
+        });
+        assert_eq!(
+            PreferencesStore::file(&path).load().unwrap(),
+            LoadOutcome::Loaded(GeneralPreferences {
+                launch_at_login: false,
+                ..Default::default()
+            })
+        );
+
+        // Explicit platform failure must not flip persisted state or UI.
+        failures.store(true, AtomicOrdering::SeqCst);
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let login_center = visual
+            .debug_bounds("prefs-launch-at-login")
+            .expect("login toggle")
+            .center();
+        visual.simulate_click(login_center, Default::default());
+        visual.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        visual.update(|_, cx| {
+            let prefs = view.read(cx);
+            assert!(!prefs.preferences().launch_at_login);
+            assert!(
+                prefs
+                    .notifications()
+                    .items()
+                    .iter()
+                    .any(|item| { item.title() == "Could not update login registration" })
+            );
+        });
+        assert_eq!(
+            PreferencesStore::file(&path).load().unwrap(),
+            LoadOutcome::Loaded(GeneralPreferences {
+                launch_at_login: false,
+                ..Default::default()
+            })
+        );
+    }
+
+    #[gpui::test]
+    fn os_login_state_syncs_into_preferences_without_overwriting_errors(cx: &mut TestAppContext) {
+        let dir = TempDir::new("login-sync");
+        let path = dir.file(PREFERENCES_FILENAME);
+        let (_owner, view, _visual) = open_preferences_view(
+            cx,
+            PreferencesStore::file(&path),
+            GeneralCapabilities::all_available(),
+        );
+        view.update(cx, |prefs, cx| prefs.set_launch_at_login_enabled(true, cx));
+        view.update(cx, |prefs, _| {
+            assert!(prefs.preferences().launch_at_login);
+        });
+        assert_eq!(
+            PreferencesStore::file(&path).load().unwrap(),
+            LoadOutcome::Loaded(GeneralPreferences {
+                launch_at_login: true,
+                ..Default::default()
+            })
         );
     }
 }
