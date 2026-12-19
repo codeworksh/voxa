@@ -157,6 +157,16 @@ impl TriggerController {
         self.last_tap = None;
     }
 
+    /// Clear transient gesture state after an OS interruption such as system
+    /// suspend, where key-up edges may be lost. Prevents stuck held keys or
+    /// expired hold timers from starting a spurious recording after resume.
+    pub fn reset(&mut self) {
+        self.pressed = false;
+        self.pending_start = None;
+        self.last_tap = None;
+        self.owned = None;
+    }
+
     /// Earliest timestamp at which [`Self::tick`] will start a held trigger.
     pub const fn next_deadline(&self) -> Option<Duration> {
         self.pending_start
