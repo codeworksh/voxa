@@ -154,6 +154,37 @@ check_slice() {
     fi
 }
 
+app_entitlements="packaging/macos/Voxa.entitlements"
+worker_entitlements="packaging/macos/voxa-speech.entitlements"
+if [[ ! -f "$app_entitlements" || ! -f "$worker_entitlements" ]]; then
+    echo "Missing macOS entitlements plists under packaging/macos/." >&2
+    exit 1
+fi
+
+is_developer_id_identity() {
+    local hash=$1
+    local identities
+    identities=$(security find-identity -v -p codesigning 2>/dev/null || true)
+    grep -i "$hash" <<<"$identities" | grep -q "Developer ID Application:"
+}
+
+sign_flags=(--force --options runtime)
+if [[ "$identity" == - ]]; then
+    sign_flags+=(--timestamp=none)
+elif [[ "${VOXA_SIGN_TIMESTAMP:-}" == "1" ]]; then
+    sign_flags+=(--timestamp)
+elif [[ "${VOXA_SIGN_TIMESTAMP:-}" == "0" ]]; then
+    sign_flags+=(--timestamp=none)
+elif is_developer_id_identity "$identity"; then
+    sign_flags+=(--timestamp)
+fi
+
+sign_item() {
+    local target_path=$1
+    shift
+    codesign "${sign_flags[@]}" "$@" --sign "$identity" "$target_path"
+}
+
 app="$artifact_dir/Voxa.app"
 # Sign separately so a locked keychain or expired certificate leaves the app intact.
 mkdir -p "$artifact_dir"
@@ -170,9 +201,26 @@ cp "$artifact_dir/voxa-speech" "$bundle/Contents/Helpers/voxa-speech"
 chmod 755 "$bundle/Contents/MacOS/voxa" "$bundle/Contents/Helpers/voxa-speech"
 check_slice "$bundle/Contents/MacOS/voxa"
 check_slice "$bundle/Contents/Helpers/voxa-speech"
-codesign --force --sign "$identity" "$bundle/Contents/Helpers/voxa-speech"
-codesign --force --sign "$identity" "$bundle"
-codesign --verify --strict "$bundle"
+# Sign inside-out: nested libraries/frameworks, then helpers, then the outer app bundle.
+if [[ -d "$bundle/Contents/Frameworks" ]]; then
+    while IFS= read -r -d '' nested_lib; do
+        sign_item "$nested_lib"
+    done < <(find "$bundle/Contents/Frameworks" -type f \( -name '*.dylib' -o -name '*.so' \) -print0 | sort -z)
+    while IFS= read -r -d '' nested_fw; do
+        sign_item "$nested_fw"
+    done < <(find "$bundle/Contents/Frameworks" -depth -type d -name '*.framework' -print0)
+fi
+sign_item "$bundle/Contents/Helpers/voxa-speech" \
+    --identifier "sh.codework.voxa.speech" \
+    --entitlements "$worker_entitlements"
+while IFS= read -r -d '' extra_helper; do
+    if [[ "$extra_helper" != "$bundle/Contents/Helpers/voxa-speech" ]]; then
+        sign_item "$extra_helper" --entitlements "$worker_entitlements"
+    fi
+done < <(find "$bundle/Contents/Helpers" -maxdepth 1 -type f -perm -111 -print0 | sort -z)
+sign_item "$bundle" --entitlements "$app_entitlements"
+codesign --verify --strict --verbose=2 "$bundle/Contents/Helpers/voxa-speech"
+codesign --verify --deep --strict --verbose=2 "$bundle"
 if [[ "$identity" == - ]]; then
     echo "Ad hoc signing can invalidate macOS privacy grants on rebuild." >&2
 fi

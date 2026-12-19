@@ -5,6 +5,7 @@
 <key>CFBundleIdentifier</key><string>sh.codework.voxa</string>
 <key>CFBundleExecutable</key><string>voxa</string>
 <key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
 <key>CFBundleShortVersionString</key><string>0.1.0</string>
 <key>CFBundleVersion</key><string>1</string>
 <key>NSAppleEventsUsageDescription</key><string>Voxa can pause Music and TV during dictation and resume playback afterward when you enable this in Recording.</string>
