@@ -5,11 +5,6 @@ static NSInteger sessionMode;
 static NSString *editSource;
 static NSValue *editRange;
 static bool stillFocused(void);
-#ifdef VOXA_MODEL
-extern bool cleanup_available(void);
-#else
-static bool cleanup_available(void) { return false; }
-#endif
 
 static NSString *substitute(NSString *text, NSString *pattern, NSString *replacement) {
     NSRegularExpression *regex = [NSRegularExpression regularExpressionWithPattern:pattern

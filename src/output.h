@@ -162,9 +162,6 @@ enum { WorkflowDone=1, RewriteApplied=2, RewriteSkipped=4,
 #if defined(VOXA_MODEL) || defined(VOXA_TEST_SCRIPT)
 extern int run_typescript(const char *,const char *,unsigned char *,size_t);
 #endif
-#ifdef VOXA_MODEL
-extern char *instruct_text(const char *,const char *);
-#endif
 
 // Only the background job supplies a report. Synchronous fallback paths
 // can apply local rules but never invoke an external or generative step.
@@ -174,12 +171,7 @@ static NSString *applySteps(NSString *text,NSInteger mode,NSDictionary *flow,BOO
     for (NSString *step in orderedSteps(flow)) {
         if (!stepEnabled(flow,step)) continue;
         if ([step isEqual:@"apple"] && !technical && report && [flow[@"instructions"] length]) {
-            char *result=NULL;
-#ifdef VOXA_MODEL
-            result=instruct_text(out.UTF8String,[flow[@"instructions"] UTF8String]);
-#endif
-            *report|=result ? RewriteApplied : RewriteSkipped;
-            if (result) {out=[NSString stringWithUTF8String:result] ?: out; free(result);}
+            *report|=RewriteSkipped;
         } else if ([step isEqual:@"typescript"] && report) {
             NSString *source=flow[@"script"];
             int count=-1;

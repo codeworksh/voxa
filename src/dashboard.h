@@ -265,8 +265,7 @@ static void refreshDictation(void) {
         [appPicker.menu addItem:item];
     }
     selectMode();
-    modelNote.stringValue = cleanup_available() ? @"Available on this Mac for short dictations in Clean mode." :
-        @"Apple Intelligence is unavailable. Voxa’s local cleanup still works.";
+    modelNote.stringValue = @"Local rule-based cleanup is available for short dictations in Clean mode.";
 }
 
 @implementation VoxaController

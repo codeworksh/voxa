@@ -53,7 +53,6 @@ unsafe extern "C" {
         technical: bool,
         report: *mut i32,
     ) -> *mut c_char;
-    fn polish_text(text: *const c_char) -> *mut c_char;
     fn end_edit();
     fn finish_text(
         text: *const c_char,
@@ -339,13 +338,21 @@ fn worker(rx: Receiver<Job>) {
                 let mut report = 0;
                 if stage == TAG_AND_POLISH
                     && !options.has_instructions
-                    && output.to_str().is_ok_and(|s| {
-                        s.encode_utf16().count() <= 500 && !s.contains(['\n', '@', '/', '_', '`'])
-                    })
-                    && let Some(clean) = take_string(unsafe { polish_text(output.as_ptr()) })
+                    && let Ok(text_str) = output.to_str()
+                    && text_str.encode_utf16().count() <= 500
+                    && !text_str.contains(['\n', '@', '/', '_', '`'])
                 {
-                    output = clean;
-                    report |= REWRITE_APPLIED;
+                    let mut cleaner = voxa_core::cleanup::TranscriptCleaner::new(
+                        voxa_core::cleanup::CleanupConfig::default(),
+                    );
+                    let outcome = cleaner.polish(text_str, false);
+                    if outcome.status() == voxa_core::cleanup::CleanupStatus::Applied
+                        && outcome.text() != text_str
+                        && let Ok(clean) = CString::new(outcome.into_text())
+                    {
+                        output = clean;
+                        report |= REWRITE_APPLIED;
+                    }
                 }
                 if !options.workflow.is_empty()
                     && let Ok(json) = CString::new(options.workflow)

@@ -26,7 +26,7 @@ Keep inference, model loading, downloads and blocking waits off the UI thread. K
 
 Before changing crate boundaries, read the [architecture decisions and dependency review checklist](docs/architecture.md).
 
-**Today** the repository builds one macOS application. Rust owns the session and a model worker thread. GPUI draws the recording indicator. Objective-C and AppKit still handle the dashboard and much of the OS integration. Swift provides a Foundation Models cleanup bridge. The current build still needs the Apple toolchain.
+**Today** the repository builds one macOS application. Rust owns the session, portable rule-based cleanup (`voxa-core::cleanup`) and a model worker thread. GPUI draws the recording indicator. Objective-C and AppKit still handle the dashboard and much of the OS integration. The retired Swift Foundation Models bridge (`src/Cleanup.swift`) and `swiftc` build requirement have been removed.
 
 **Migration target** is a Rust Cargo workspace with a GPUI desktop app and a separate speech process. Use the [architecture issues](https://github.com/codeworksh/voxa/issues?q=is%3Aissue%20label%3Aarchitecture) to see which parts have landed. Check the actual checkout before assuming a crate, executable or platform exists.
 
@@ -63,7 +63,7 @@ Target Apple Silicon and Intel Macs, Windows, and Linux with X11 and Wayland. Ch
 | Native text insertion and manual copy fallback | [insertion.rs](crates/voxa-platform/src/insertion.rs), [insertion tests](crates/voxa-platform/tests/insertion.rs), [destination compatibility matrix](docs/dictation-compatibility.md) |
 | Native paste gestures | [Quartz](crates/voxa-platform-macos/src/lib.rs), [SendInput](crates/voxa-platform-windows/src/lib.rs), [XTest and Wayland portal](crates/voxa-platform-linux/src/lib.rs) |
 | Temporary clipboard staging and restoration | [pasteboard.h](src/pasteboard.h), [private pasteboard checks](tests/pasteboard.m) |
-| Output and cleanup | [output.h](src/output.h), [transform.rs](src/transform.rs), [tagger](src/tagger/mod.rs), [Cleanup.swift](src/Cleanup.swift) |
+| Output and cleanup | [output.h](src/output.h), [transform.rs](src/transform.rs), [tagger](src/tagger/mod.rs), [cleanup.rs](crates/voxa-core/src/cleanup.rs) |
 | Portable workflow, vocabulary and formatting | [workflow.rs](crates/voxa-core/src/workflow.rs), [workflow tests](crates/voxa-core/tests/workflow.rs) |
 | Meetings and external clients | [meeting.rs](src/meeting.rs), [meeting_audio.h](src/meeting_audio.h), [integrations.rs](src/integrations.rs) |
 | Native build and app bundle | `VOXA_SIGNING_IDENTITY=- ./build.sh --locked` and `python3 tests/packaging.py target/debug/Voxa.app`; cross-build with `--target x86_64-apple-darwin` and check `target/x86_64-apple-darwin/debug/Voxa.app` |

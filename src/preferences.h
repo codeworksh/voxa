@@ -173,7 +173,7 @@ static NSString *prepareOutput(NSString *text,NSInteger mode,BOOL secure,int *st
     if (mode==LiteralMode || (isTechnicalInput(text,mode) && !singleSymbol) || secure) {
         *stage = ApplyRules;
     } else if (mode==CleanMode && [prefs() boolForKey:@"localModel"] &&
-               text.length<=500 && cleanup_available()) {
+               text.length<=500) {
         *stage = TagAndPolish;
     } else {
         *stage = Tag;
