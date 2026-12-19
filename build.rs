@@ -26,40 +26,6 @@ fn main() {
         println!("cargo:rerun-if-changed=src/{name}");
     }
     println!("cargo:rerun-if-changed=src/intelligence.h");
-    println!("cargo:rerun-if-changed=src/Cleanup.swift");
-
-    let out = std::env::var("OUT_DIR").unwrap();
-    let target_arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
-    let arch = match target_arch.as_str() {
-        "aarch64" => "arm64",
-        "x86_64" => "x86_64",
-        other => panic!("Unsupported macOS target architecture: {other}"),
-    };
-    let status = std::process::Command::new("xcrun")
-        .args([
-            "swiftc",
-            "-module-cache-path",
-            &format!("{out}/swift-cache"),
-            "-target",
-            &format!("{arch}-apple-macos13.0"),
-            "-parse-as-library",
-            "-emit-library",
-            "-static",
-            "src/Cleanup.swift",
-            "-o",
-            &format!("{out}/libcleanup.a"),
-        ])
-        .status()
-        .expect("Xcode with the macOS 26 SDK is required");
-    assert!(
-        status.success(),
-        "Could not build the local cleanup model bridge"
-    );
-    println!("cargo:rustc-link-search=native={out}");
-    println!("cargo:rustc-link-lib=static=cleanup");
-    println!("cargo:rustc-link-arg=-Wl,-weak_framework,FoundationModels");
-    println!("cargo:rustc-link-arg=-Wl,-rpath,/usr/lib/swift");
-    println!("cargo:rustc-link-search=native=/usr/lib/swift");
     println!("cargo:rerun-if-changed=src/mac.m");
     println!("cargo:rerun-if-changed=src/tagger.m");
     println!("cargo:rerun-if-changed=src/preferences.h");

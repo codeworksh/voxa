@@ -364,8 +364,7 @@ static void buildOutput(NSView *page) {
     label(v,0,91,390,14,@"Apple Intelligence instructions  ·  optional",Primary,YES);
     scriptButton=action(v,NSMakeRect(406,82,134,29),@"TypeScript…",@selector(editScript:),0,Surface,Primary);
     instructions=outputEditor(v,116,56);
-    label(v,0,177,540,12,cleanup_available() ? @"On-device rewrite for short prose. Check the result before using it." :
-        @"Unavailable on this Mac. Other workflow steps still run.",Secondary,NO);
+    label(v,0,177,540,12,@"Generative AI rewrites are unavailable. Other workflow steps still run.",Secondary,NO);
     label(v,0,210,540,14,@"Replacements  ·  one per line, e.g. team => Design team",Primary,YES);
     localRules=outputEditor(v,236,61);
     label(v,0,312,540,14,@"Template  ·  place {text} where the dictation should go",Primary,YES);

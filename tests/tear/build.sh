@@ -13,8 +13,6 @@ rustc --edition 2024 --crate-type cdylib spoken.rs -o ../../target/tear-spoken.d
 for harness in lifecycle settings activity vocab; do
   build_bridge "$harness" "tear-$harness"
 done
-xcrun swiftc -emit-library -module-cache-path ../../target/tear-swift-cache \
-  ../../src/Cleanup.swift Validators.swift -o ../../target/tear-validators.dylib
 
 # Use the freshly built executable with the same local model as tests/tagger.sh.
 if [ -d ../../target/debug/Voxa.app/Contents/Resources/cleanup-v3 ]; then
