@@ -13,6 +13,17 @@ open target/debug/Voxa.app
 
 Use the app bundle so macOS sees the microphone usage description. The command above builds locally without a certificate. For certificate signing, omit the override, run `security find-identity -v -p codesigning` and save the 40-character hash of your chosen certificate in `.voxa-signing-identity`. The build only uses this project-local choice or an explicit `VOXA_SIGNING_IDENTITY` override. Keep the same signing identity across rebuilds. If signing fails, the last app stays intact. Ad hoc builds tie permissions to a specific binary and can leave a stale Accessibility switch after a rebuild. If Voxa says “Manual copy” while System Settings shows Voxa as enabled, click **Settings → Already on? Show Voxa in Finder and open Accessibility**, remove only Voxa from Privacy & Security → Accessibility, add the current app bundle again, then quit and reopen Voxa. Confirm both rows say Enabled.
 
+Each bundle is thin for one architecture and contains the desktop executable at `Contents/MacOS/voxa`, the speech worker at `Contents/Helpers/voxa-speech`, and the Core ML cleanup model under `Contents/Resources/cleanup-v3`. Build the Intel bundle on an Apple Silicon Mac with the installed `x86_64-apple-darwin` Rust target and the same macOS SDK:
+
+```sh
+VOXA_SIGNING_IDENTITY=- ./build.sh --locked
+VOXA_SIGNING_IDENTITY=- ./build.sh --locked --target x86_64-apple-darwin
+python3 tests/packaging.py target/debug/Voxa.app --smoke-tagger
+python3 tests/packaging.py target/x86_64-apple-darwin/debug/Voxa.app
+```
+
+`build.sh` requires matching app, worker and client crate versions, builds the worker with `parakeet-metal` and `whisper-metal`, verifies both executables contain only the requested architecture slice, and signs the nested worker before the bundle. `tests/packaging.py` copies the bundle to a temporary clean-install location, checks the plist, architecture slices, system-only dynamic dependencies and code signature, then launches the app and worker version commands and completes a real worker protocol handshake. `--smoke-tagger` additionally runs the bundled cleanup model. On an Apple Silicon host the Intel bundle is launched through Rosetta; launching the Intel bundle on physical Intel hardware is not yet verified.
+
 1. Enable Microphone in Settings. Enable Accessibility if you want automatic paste.
 2. Place the cursor in a blank TextEdit document. Hold Fn (Globe) until Listening appears, speak, then release. The first use may take longer while Metal prepares its kernels.
 3. Press Esc during recording to cancel. Control + Shift + V pastes the last completed dictation again. The Voxa menu also has Copy last dictation.
@@ -322,6 +333,7 @@ cargo build --locked -p voxa-speech
 target/debug/voxa --version
 target/debug/voxa-speech --version
 python3 tests/executables.py
+python3 tests/packaging.py target/debug/Voxa.app
 ```
 
 The [Workspace workflow](.github/workflows/workspace.yml) runs formatting, dependency rules and Clippy on Linux, then builds the portable crates and runs the shared crate, platform adapter and model-free speech tests on macOS, Windows and Linux for relevant pull requests and pushes to main. On macOS it also tests the opt-in GPUI prototype. The [Speech IPC workflow](.github/workflows/speech-ipc.yml) runs the model-free worker executable, supervisor and client tests on Linux. CI builds and runs host binaries on each runner; it does not cross-compile or exercise hardware inference, microphone capture or native paste, and the Windows speech worker integration tests are skipped because their supervisor harness currently uses Unix process helpers.

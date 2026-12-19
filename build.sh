@@ -17,19 +17,160 @@ if [[ "$identity" != - && ! "$identity" =~ ^[[:xdigit:]]{40}$ ]]; then
     echo "Expected a 40-character signing certificate hash." >&2
     exit 1
 fi
-cargo build "$@"
+
+package_version() {
+    sed -n 's/^version = "\(.*\)"$/\1/p' "$1" | head -n 1
+}
+app_version=$(package_version Cargo.toml)
+worker_version=$(package_version crates/voxa-speech/Cargo.toml)
+client_version=$(package_version crates/voxa-speech-client/Cargo.toml)
+if [[ -z "$app_version" || "$app_version" != "$worker_version" || "$worker_version" != "$client_version" ]]; then
+    echo "App, worker and client crate versions must match ($app_version, $worker_version, $client_version)." >&2
+    exit 1
+fi
+
+root_args=("$@")
 profile=debug
-if [[ " $* " == *" --release "* ]]; then profile=release; fi
-app="target/$profile/Voxa.app"
+target=""
+target_dir=target
+target_dir_set=0
+profile_name=""
+release=0
+locked=0
+frozen=0
+offline=0
+i=0
+while [[ $i -lt ${#root_args[@]} ]]; do
+    arg=${root_args[$i]}
+    case "$arg" in
+        --release)
+            release=1
+            profile=release
+            ;;
+        --profile)
+            i=$((i + 1))
+            if [[ $i -ge ${#root_args[@]} ]]; then
+                echo "--profile requires a value." >&2
+                exit 1
+            fi
+            profile_name=${root_args[$i]}
+            ;;
+        --profile=*)
+            profile_name=${arg#--profile=}
+            ;;
+        --target)
+            i=$((i + 1))
+            if [[ $i -ge ${#root_args[@]} ]]; then
+                echo "--target requires a value." >&2
+                exit 1
+            fi
+            target=${root_args[$i]}
+            ;;
+        --target=*)
+            target=${arg#--target=}
+            ;;
+        --target-dir)
+            i=$((i + 1))
+            if [[ $i -ge ${#root_args[@]} ]]; then
+                echo "--target-dir requires a value." >&2
+                exit 1
+            fi
+            target_dir=${root_args[$i]}
+            target_dir_set=1
+            ;;
+        --target-dir=*)
+            target_dir=${arg#--target-dir=}
+            target_dir_set=1
+            ;;
+        --locked)
+            locked=1
+            ;;
+        --frozen)
+            frozen=1
+            ;;
+        --offline)
+            offline=1
+            ;;
+    esac
+    i=$((i + 1))
+done
+if [[ -n "$profile_name" ]]; then
+    case "$profile_name" in
+        dev) profile=debug ;;
+        release) profile=release ;;
+        *) profile=$profile_name ;;
+    esac
+fi
+
+if [[ -n "$target" ]]; then
+    case "$target" in
+        aarch64-apple-darwin) expected_arch=arm64 ;;
+        x86_64-apple-darwin) expected_arch=x86_64 ;;
+        *)
+            echo "Unsupported macOS target: $target (use aarch64-apple-darwin or x86_64-apple-darwin)." >&2
+            exit 1
+            ;;
+    esac
+    artifact_dir="$target_dir/$target/$profile"
+else
+    case "$(uname -m)" in
+        arm64) expected_arch=arm64 ;;
+        x86_64) expected_arch=x86_64 ;;
+        *)
+            echo "build.sh requires macOS on Apple Silicon or Intel." >&2
+            exit 1
+            ;;
+    esac
+    artifact_dir="$target_dir/$profile"
+fi
+
+cargo build ${root_args[@]+"${root_args[@]}"}
+if [[ ! -f "$artifact_dir/voxa" ]]; then
+    echo "Expected desktop binary at $artifact_dir/voxa." >&2
+    exit 1
+fi
+
+worker_args=()
+if [[ $locked -eq 1 ]]; then worker_args+=(--locked); fi
+if [[ $frozen -eq 1 ]]; then worker_args+=(--frozen); fi
+if [[ $offline -eq 1 ]]; then worker_args+=(--offline); fi
+if [[ $release -eq 1 ]]; then worker_args+=(--release); fi
+if [[ -n "$profile_name" ]]; then worker_args+=(--profile "$profile_name"); fi
+if [[ -n "$target" ]]; then worker_args+=(--target "$target"); fi
+if [[ $target_dir_set -eq 1 ]]; then worker_args+=(--target-dir "$target_dir"); fi
+cargo build ${worker_args[@]+"${worker_args[@]}"} -p voxa-speech --features parakeet-metal,whisper-metal
+if [[ ! -f "$artifact_dir/voxa-speech" ]]; then
+    echo "Expected speech worker at $artifact_dir/voxa-speech." >&2
+    exit 1
+fi
+
+check_slice() {
+    local binary=$1
+    local archs
+    archs=$(xcrun lipo -archs "$binary")
+    if [[ "$archs" != "$expected_arch" ]]; then
+        echo "Expected $binary to contain only $expected_arch, found: $archs." >&2
+        exit 1
+    fi
+}
+
+app="$artifact_dir/Voxa.app"
 # Sign separately so a locked keychain or expired certificate leaves the app intact.
-stage=$(mktemp -d "target/$profile/.voxa.XXXXXX")
+mkdir -p "$artifact_dir"
+stage=$(mktemp -d "$artifact_dir/.voxa.XXXXXX")
 trap 'rm -rf "$stage"' EXIT
 bundle="$stage/Voxa.app"
-mkdir -p "$bundle/Contents/MacOS"
+mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Helpers"
 cp Info.plist "$bundle/Contents/"
+/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $app_version" "$bundle/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $(date +%s)" "$bundle/Contents/Info.plist"
 bash cleanup-model.sh "$bundle/Contents/Resources/cleanup-v3"
-cp "target/$profile/voxa" "$bundle/Contents/MacOS/voxa"
+cp "$artifact_dir/voxa" "$bundle/Contents/MacOS/voxa"
+cp "$artifact_dir/voxa-speech" "$bundle/Contents/Helpers/voxa-speech"
+chmod 755 "$bundle/Contents/MacOS/voxa" "$bundle/Contents/Helpers/voxa-speech"
+check_slice "$bundle/Contents/MacOS/voxa"
+check_slice "$bundle/Contents/Helpers/voxa-speech"
+codesign --force --sign "$identity" "$bundle/Contents/Helpers/voxa-speech"
 codesign --force --sign "$identity" "$bundle"
 codesign --verify --strict "$bundle"
 if [[ "$identity" == - ]]; then

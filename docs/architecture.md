@@ -243,7 +243,7 @@ CPU-only worker inference is a validated runtime path for both Parakeet and Whis
 From the repository root:
 
 - On Linux or Windows: `cargo check --locked -p voxa-core -p voxa-platform -p voxa-audio`
-- On macOS: `VOXA_SIGNING_IDENTITY=- ./build.sh --locked` for the app bundle
+- On macOS: `VOXA_SIGNING_IDENTITY=- ./build.sh --locked` for the host app bundle; add `--target x86_64-apple-darwin` or `--target aarch64-apple-darwin` for the other architecture, then run `python3 tests/packaging.py <bundle>` to inspect slices and launch a clean install
 - Dependency and feature checks: `python3 tests/dependencies.py`
 - Default and CPU-only graphs on macOS: `cargo tree --locked -p voxa --target aarch64-apple-darwin -e features` and `cargo tree --locked -p voxa --target aarch64-apple-darwin --no-default-features --features inference-cpu -e features`
 - Forwarded inference features appear on the inverse graph: `cargo tree --locked -p voxa --target aarch64-apple-darwin -e features -i transcribe-cpp`
