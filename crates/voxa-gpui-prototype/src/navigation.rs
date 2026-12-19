@@ -12,6 +12,7 @@ use crate::{
     },
     history::{HistoryRetention, HistoryState, HistoryView},
     home::{HomeState, HomeView},
+    insights::{InsightsView, StatisticsStore, UsageStatistics},
     models::{MemoryModelAdapter, ModelsView},
     output::{OutputPreferencesStore, OutputPreferencesView},
     preferences::{GeneralCapabilities, GeneralPreferencesView, PreferencesStore},
@@ -134,6 +135,7 @@ pub struct Dashboard {
     action_focus: [FocusHandle; CORE_ACTION_LABELS.len()],
     pages: [Page; SECTIONS.len()],
     home: Entity<HomeView>,
+    insights: Entity<InsightsView>,
     history: Entity<HistoryView>,
     shortcuts: Entity<ShortcutsView>,
     models: Entity<ModelsView>,
@@ -229,6 +231,9 @@ impl Dashboard {
                             .home
                             .update(cx, |home, cx| home.set_theme(theme, cx));
                         dashboard
+                            .insights
+                            .update(cx, |insights, cx| insights.set_theme(theme, cx));
+                        dashboard
                             .history
                             .update(cx, |history, cx| history.set_theme(theme, cx));
                         dashboard
@@ -260,6 +265,29 @@ impl Dashboard {
         };
         let home =
             cx.new(|cx| HomeView::new(theme, bridge.clone(), initial_home_state, window, cx));
+        #[cfg(test)]
+        let statistics_store = StatisticsStore::memory();
+        #[cfg(not(test))]
+        let statistics_store =
+            StatisticsStore::default_user_store().unwrap_or_else(StatisticsStore::memory);
+        let insights = cx.new(|cx| {
+            InsightsView::new(
+                theme,
+                statistics_store,
+                initial_prefs.save_history,
+                bridge.clone(),
+                cx,
+            )
+        });
+        let weak_home_for_stats = home.downgrade();
+        let weak_insights_for_history = insights.downgrade();
+        insights.update(cx, |insights, _| {
+            insights.set_on_statistics_change(move |stats: UsageStatistics, _, cx| {
+                let _ = weak_home_for_stats.update(cx, |home, cx| {
+                    home.set_activity_totals(stats.activity, cx);
+                });
+            });
+        });
         let initial_history_state =
             HistoryState::with_retention(HistoryRetention::from_preferences(&initial_prefs));
         let history = cx.new(|cx| HistoryView::new(theme, initial_history_state, window, cx));
@@ -327,6 +355,9 @@ impl Dashboard {
                 let retention = HistoryRetention::from_preferences(updated);
                 let _ = weak_home.update(cx, |home, cx| {
                     home.set_history_enabled(save_history, cx);
+                });
+                let _ = weak_insights_for_history.update(cx, |insights, cx| {
+                    insights.set_history_enabled(save_history, cx);
                 });
                 let remaining = weak_history
                     .update(cx, |history, cx| {
@@ -415,6 +446,8 @@ impl Dashboard {
                     let theme = Theme::from_appearance(resolved);
                     this.theme = theme;
                     this.home.update(cx, |home, cx| home.set_theme(theme, cx));
+                    this.insights
+                        .update(cx, |insights, cx| insights.set_theme(theme, cx));
                     this.history
                         .update(cx, |history, cx| history.set_theme(theme, cx));
                     this.shortcuts
@@ -457,6 +490,7 @@ impl Dashboard {
             action_focus,
             pages,
             home,
+            insights,
             history,
             shortcuts,
             models,
@@ -491,6 +525,11 @@ impl Dashboard {
     }
 
     #[cfg(test)]
+    pub(crate) fn insights_view(&self) -> &Entity<InsightsView> {
+        &self.insights
+    }
+
+    #[cfg(test)]
     pub(crate) fn shortcuts_view(&self) -> &Entity<ShortcutsView> {
         &self.shortcuts
     }
@@ -506,6 +545,8 @@ impl Dashboard {
         if self.theme != theme {
             self.theme = theme;
             self.home.update(cx, |home, cx| home.set_theme(theme, cx));
+            self.insights
+                .update(cx, |insights, cx| insights.set_theme(theme, cx));
             self.history
                 .update(cx, |history, cx| history.set_theme(theme, cx));
             self.shortcuts
@@ -537,6 +578,9 @@ impl Dashboard {
         if self.active == HOME_INDEX {
             self.home
                 .update(cx, |home, cx| home.focus_initial(window, cx));
+        } else if self.active == INSIGHTS_INDEX {
+            self.insights
+                .update(cx, |insights, cx| insights.focus_initial(window, cx));
         } else if self.active == HISTORY_INDEX {
             self.history
                 .update(cx, |history, cx| history.focus_initial(window, cx));
@@ -625,6 +669,8 @@ impl Dashboard {
         ));
         if self.active == HOME_INDEX {
             nodes.extend(self.home.read(cx).accessible_nodes());
+        } else if self.active == INSIGHTS_INDEX {
+            nodes.extend(self.insights.read(cx).accessible_nodes());
         } else if self.active == HISTORY_INDEX {
             nodes.extend(self.history.read(cx).accessible_nodes());
         } else if self.active == SHORTCUTS_INDEX {
@@ -741,6 +787,10 @@ impl Dashboard {
             && self
                 .demo
                 .update(cx, |demo, cx| demo.dismiss_active(window, cx)))
+            || (self.active == INSIGHTS_INDEX
+                && self
+                    .insights
+                    .update(cx, |insights, cx| insights.dismiss_active(window, cx)))
             || (self.active == HISTORY_INDEX
                 && self
                     .history
@@ -862,6 +912,7 @@ impl Render for Dashboard {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let active = self.active;
         let home_active = active == HOME_INDEX;
+        let insights_active = active == INSIGHTS_INDEX;
         let history_active = active == HISTORY_INDEX;
         let shortcuts_active = active == SHORTCUTS_INDEX;
         let models_active = active == MODELS_INDEX;
@@ -870,6 +921,7 @@ impl Render for Dashboard {
         let demo_active = active == COMPONENTS_INDEX;
         let settings_active = active == SETTINGS_INDEX;
         let custom_page = home_active
+            || insights_active
             || history_active
             || shortcuts_active
             || models_active
@@ -878,6 +930,7 @@ impl Render for Dashboard {
             || demo_active
             || settings_active;
         let home = self.home.clone();
+        let insights = self.insights.clone();
         let history = self.history.clone();
         let shortcuts = self.shortcuts.clone();
         let models = self.models.clone();
@@ -1231,6 +1284,7 @@ impl Render for Dashboard {
                     }))
                     .child(home)
             })
+            .when(insights_active, |panel| panel.child(insights))
             .when(history_active, |panel| panel.child(history))
             .when(shortcuts_active, |panel| panel.child(shortcuts))
             .when(models_active, |panel| panel.child(models))
@@ -2231,6 +2285,105 @@ mod tests {
         });
         assert!(visual.debug_bounds("voxa-models-view").is_some());
         assert!(visual.debug_bounds("models-memory-card").is_some());
+    }
+
+    #[gpui::test]
+    fn insights_view_navigates_syncs_home_totals_and_resets_statistics(cx: &mut TestAppContext) {
+        cx.update(bind_keys);
+        let (_owner, dashboard, mut visual) = open_dashboard_at(cx, 740.0, 1040.0);
+        visual.simulate_keystrokes("cmd-2");
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            assert_eq!(SECTIONS[dashboard.read(cx).active].0, "Insights");
+            let nodes = dashboard.read(cx).accessible_nodes(cx);
+            assert_eq!(crate::a11y::validate_nodes(&nodes), Ok(()));
+            assert!(nodes.iter().any(|node| node.id == "insights-activity-card"));
+            assert!(nodes.iter().any(|node| node.id == "insights-timing-card"));
+            assert!(
+                nodes
+                    .iter()
+                    .any(|node| node.id == "insights-diagnostics-card")
+            );
+            assert!(
+                nodes
+                    .iter()
+                    .any(|node| node.id == "insights-history-status")
+            );
+            let _ = window.draw(cx);
+        });
+        assert!(visual.debug_bounds("voxa-insights-view").is_some());
+        let insights = visual.update(|_, cx| dashboard.read(cx).insights_view().clone());
+        // Record a dictation while history is disabled; totals and timing update
+        // without any transcript retention.
+        visual.update(|window, cx| {
+            insights.update(cx, |view, cx| {
+                view.record_dictation(120, 60.0, Some(0.5), Some(0.2), window, cx);
+            });
+        });
+        visual.update(|window, cx| {
+            let view = dashboard.read(cx);
+            assert_eq!(
+                view.insights_view().read(cx).statistics().formatted_words(),
+                "120"
+            );
+            assert_eq!(
+                view.insights_view()
+                    .read(cx)
+                    .statistics()
+                    .average_total_ms(),
+                Some(700)
+            );
+            assert_eq!(view.home.read(cx).state().activity.formatted_words(), "120");
+            let _ = window.draw(cx);
+        });
+        // Confirm reset clears both Insights and Home totals.
+        let reset = visual
+            .debug_bounds("insights-reset-statistics")
+            .expect("reset statistics")
+            .center();
+        visual.simulate_click(reset, Default::default());
+        visual.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(visual.debug_bounds("insights-reset-dialog-card").is_some());
+        let confirm = visual
+            .debug_bounds("insights-reset-dialog-confirm")
+            .expect("confirm reset")
+            .center();
+        visual.simulate_click(confirm, Default::default());
+        visual.update(|window, cx| {
+            let view = dashboard.read(cx);
+            assert!(view.insights_view().read(cx).statistics().is_empty());
+            assert!(view.home.read(cx).state().activity.is_empty());
+            let nodes = view.accessible_nodes(cx);
+            assert_eq!(crate::a11y::validate_nodes(&nodes), Ok(()));
+            let _ = window.draw(cx);
+        });
+    }
+
+    #[gpui::test]
+    fn insights_view_fits_minimum_and_default_windows_in_both_appearances(cx: &mut TestAppContext) {
+        cx.update(bind_keys);
+        for (width, height) in [(620.0, 530.0), (740.0, 570.0)] {
+            let (_owner, view, mut visual) = open_dashboard_at(cx, width, height);
+            visual.simulate_keystrokes("cmd-2");
+            visual.run_until_parked();
+            for appearance in [ThemeAppearance::Light, ThemeAppearance::Dark] {
+                visual.update(|window, cx| {
+                    view.update(cx, |view, cx| view.apply_appearance(appearance, cx));
+                    let _ = window.draw(cx);
+                });
+                let content = visual.debug_bounds("voxa-content").expect("content");
+                let root = visual
+                    .debug_bounds("voxa-insights-view")
+                    .expect("insights root");
+                assert_inside(root, content, "insights view");
+                assert!(
+                    visual.debug_bounds("insights-activity-card").is_some(),
+                    "activity card visible in {appearance:?} at {width}x{height}"
+                );
+            }
+        }
     }
 
     #[gpui::test]
