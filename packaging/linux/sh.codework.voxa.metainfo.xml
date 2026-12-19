@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>sh.codework.voxa</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <name>Voxa</name>
+  <summary>Offline-first desktop dictation</summary>
+  <description>
+    <p>
+      Voxa is an offline-first desktop dictation application powered by local
+      Parakeet and Whisper speech models running in an isolated speech worker
+      process. Hold a shortcut, speak, and release to insert text where you are
+      typing while keeping audio and transcripts private on your machine.
+    </p>
+    <p>
+      Voxa supports push-to-talk, hands-free dictation, immediate cancellation,
+      destination protection, and explicit manual copy fallback on X11 and
+      Wayland desktops.
+    </p>
+  </description>
+  <launchable type="desktop-id">sh.codework.voxa.desktop</launchable>
+  <provides>
+    <binary>voxa</binary>
+  </provides>
+  <url type="homepage">https://github.com/codeworksh/voxa</url>
+  <url type="bugtracker">https://github.com/codeworksh/voxa/issues</url>
+  <developer id="sh.codework">
+    <name>codeworksh</name>
+  </developer>
+  <content_rating type="oars-1.1" />
+  <supports>
+    <control>keyboard</control>
+    <control>pointing</control>
+  </supports>
+  <releases>
+    <release version="0.1.0" date="2026-12-19" />
+  </releases>
+</component>

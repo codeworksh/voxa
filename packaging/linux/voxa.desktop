@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Version=1.5
+Name=Voxa
+GenericName=Offline Desktop Dictation
+Comment=Offline-first desktop dictation with local speech recognition
+Exec=voxa
+TryExec=voxa
+Icon=sh.codework.voxa
+Terminal=false
+Categories=AudioVideo;Audio;Utility;Accessibility;
+Keywords=dictation;speech;transcription;voice;offline;parakeet;whisper;
+StartupNotify=true
+StartupWMClass=voxa
+X-GNOME-UsesNotifications=true
