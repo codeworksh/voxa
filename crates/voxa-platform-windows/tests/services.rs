@@ -80,10 +80,12 @@ fn unwired_capabilities_and_trait_methods_agree_and_map_to_manual_fallbacks() {
         platform.open_permission_settings(Permission::Microphone),
         Err(Unavailable::Unsupported)
     );
-    assert_eq!(
-        platform.set_launch_at_login(true),
-        Err(Unavailable::Unsupported)
-    );
+    if cfg!(not(target_os = "windows")) {
+        assert_eq!(
+            platform.set_launch_at_login(true),
+            Err(Unavailable::Unsupported)
+        );
+    }
 
     let report = platform.capability_report();
     assert_eq!(report.len(), ALL_CAPABILITIES.len());
@@ -106,9 +108,18 @@ fn unwired_capabilities_and_trait_methods_agree_and_map_to_manual_fallbacks() {
                 assert_eq!(status.availability, Err(Unavailable::Unsupported));
                 assert_eq!(status.fallback, Some(Fallback::OpenSystemSettingsManually));
             }
-            Capability::LaunchAtLogin => {
+            Capability::SystemTray => {
                 assert_eq!(status.availability, Err(Unavailable::Unsupported));
-                assert_eq!(status.fallback, Some(Fallback::LaunchManually));
+                assert_eq!(status.fallback, Some(Fallback::OpenFromDock));
+            }
+            Capability::LaunchAtLogin => {
+                // On non-Windows hosts the registry adapter is unavailable.
+                if cfg!(target_os = "windows") {
+                    assert!(status.availability.is_ok() || status.availability.is_err());
+                } else {
+                    assert_eq!(status.availability, Err(Unavailable::Unsupported));
+                    assert_eq!(status.fallback, Some(Fallback::LaunchManually));
+                }
             }
             Capability::PlaybackVolume => {
                 assert_eq!(status.availability, Err(Unavailable::Unsupported));

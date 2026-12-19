@@ -4,7 +4,10 @@
 //! [`CapabilityProbe`] so revocations, compositor restarts, and unavailable
 //! portals are observed immediately without prompting or crashing.
 
-use crate::capabilities::{CapabilityProbe, LinuxCapabilities, SystemProbe};
+use crate::{
+    autostart::Autostart,
+    capabilities::{CapabilityProbe, LinuxCapabilities, SystemProbe},
+};
 use voxa_platform::{
     Authorization, Capability, Clipboard, Permission, Permissions, Platform, Restoration, Shortcut,
     Shortcuts, SystemIntegration, Unavailable, insertion::InsertionFacility, permissions::Desktop,
@@ -35,6 +38,7 @@ pub struct LinuxPlatform<P = SystemProbe> {
     leased: bool,
     generation: u64,
     clipboard: String,
+    autostart: Option<Autostart>,
 }
 
 impl LinuxPlatform<SystemProbe> {
@@ -58,7 +62,15 @@ impl<P: CapabilityProbe> LinuxPlatform<P> {
             leased: false,
             generation: 0,
             clipboard: String::new(),
+            autostart: None,
         }
+    }
+
+    /// Override the autostart controller for deterministic tests or a custom
+    /// executable entry.
+    pub fn with_autostart(mut self, autostart: Autostart) -> Self {
+        self.autostart = Some(autostart);
+        self
     }
 
     /// Borrow the underlying probe (useful in tests to inspect call counts).
@@ -166,7 +178,19 @@ impl<P: CapabilityProbe> SystemIntegration for LinuxPlatform<P> {
         self.probe(Capability::PermissionSettings)
     }
 
-    fn set_launch_at_login(&mut self, _enabled: bool) -> Result<(), Unavailable> {
-        self.probe(Capability::LaunchAtLogin)
+    fn launch_at_login(&self) -> Result<bool, Unavailable> {
+        self.probe(Capability::LaunchAtLogin)?;
+        match &self.autostart {
+            Some(autostart) => autostart.is_enabled(),
+            None => Autostart::current()?.is_enabled(),
+        }
+    }
+
+    fn set_launch_at_login(&mut self, enabled: bool) -> Result<(), Unavailable> {
+        self.probe(Capability::LaunchAtLogin)?;
+        match &self.autostart {
+            Some(autostart) => autostart.set_enabled(enabled),
+            None => Autostart::current()?.set_enabled(enabled),
+        }
     }
 }

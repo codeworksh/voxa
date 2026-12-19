@@ -11,13 +11,14 @@ use voxa_platform::{
 };
 
 /// Every capability evaluated by [`capability_report`].
-pub const ALL_CAPABILITIES: [Capability; 9] = [
+pub const ALL_CAPABILITIES: [Capability; 10] = [
     Capability::Microphone,
     Capability::TextInsertion,
     Capability::GlobalShortcuts,
     Capability::ExplicitCopy,
     Capability::LocalClipboardLease,
     Capability::PermissionSettings,
+    Capability::SystemTray,
     Capability::LaunchAtLogin,
     Capability::PlaybackVolume,
     Capability::MediaPause,
@@ -146,6 +147,7 @@ pub const fn evaluate_capability(
         | Capability::ExplicitCopy
         | Capability::LocalClipboardLease
         | Capability::PermissionSettings
+        | Capability::SystemTray
         | Capability::LaunchAtLogin
         | Capability::PlaybackVolume
         | Capability::MediaPause => Err(Unavailable::Unsupported),
@@ -205,6 +207,7 @@ mod tests {
                 Capability::PermissionSettings,
                 Fallback::OpenSystemSettingsManually,
             ),
+            (Capability::SystemTray, Fallback::OpenFromDock),
             (Capability::LaunchAtLogin, Fallback::LaunchManually),
             (Capability::PlaybackVolume, Fallback::AdjustPlaybackManually),
             (Capability::MediaPause, Fallback::PauseMediaManually),

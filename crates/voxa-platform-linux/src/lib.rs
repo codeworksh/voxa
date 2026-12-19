@@ -10,6 +10,7 @@
 //! Once V-down is attempted, success means the paste may have been sent; keep
 //! the lease armed even if key release or the portal reply failed.
 
+pub mod autostart;
 pub mod capabilities;
 #[cfg(target_os = "linux")]
 mod native;
@@ -17,6 +18,7 @@ pub mod platform;
 pub mod session;
 pub mod shortcuts;
 
+pub use autostart::Autostart;
 pub use capabilities::{
     CapabilityProbe, LinuxCapabilities, PortalInterface, REMOTE_DESKTOP_KEYBOARD_DEVICE,
     RemoteDesktopPortal, StaticProbe, SystemCapabilities, SystemProbe, WaylandCapabilities,

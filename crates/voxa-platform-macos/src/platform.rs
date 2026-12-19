@@ -22,6 +22,7 @@ use crate::{
     clipboard::{MacOsClipboard, MacOsClipboardLease, general_pasteboard_available},
     objc::{AutoreleasePool, ns_string_from_cstr, objc_getClass, objc_msgSend, sel_registerName},
     playback::probe_volume_capability,
+    tray::status_bar_available,
 };
 
 const MIC_SETTINGS_URL: &CStr =
@@ -239,6 +240,35 @@ fn workspace_available() -> bool {
 fn sm_app_service_available() -> bool {
     // SAFETY: Passive Objective-C runtime class lookup; never prompts or mutates.
     unsafe { !objc_getClass(c"SMAppService".as_ptr()).is_null() }
+}
+
+/// Maps `SMAppServiceStatus` values to whether login registration is active.
+pub const fn launch_at_login_enabled(status: isize) -> bool {
+    matches!(status, 1 | 2)
+}
+
+/// Passively read `SMAppService.mainAppService.status` (macOS 13+).
+fn launch_at_login_status() -> Result<isize, Unavailable> {
+    let _pool = AutoreleasePool::push();
+    // SAFETY: `mainAppService` and `status` are passive AppKit/ServiceManagement
+    // selectors invoked with exact C ABI signatures. No error pointer is used.
+    unsafe {
+        let cls = objc_getClass(c"SMAppService".as_ptr());
+        if cls.is_null() {
+            return Err(Unavailable::Unsupported);
+        }
+        let sel_main = sel_registerName(c"mainAppService".as_ptr());
+        let msg_main: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
+            std::mem::transmute(objc_msgSend as *const ());
+        let service = msg_main(cls, sel_main);
+        if service.is_null() {
+            return Err(Unavailable::TemporarilyUnavailable);
+        }
+        let sel_status = sel_registerName(c"status".as_ptr());
+        let msg_status: unsafe extern "C" fn(*mut c_void, *mut c_void) -> isize =
+            std::mem::transmute(objc_msgSend as *const ());
+        Ok(msg_status(service, sel_status))
+    }
 }
 
 /// Carbon virtual key code and modifier mask for a global macOS shortcut.
@@ -472,7 +502,17 @@ impl SystemIntegration for MacOsPlatform {
         }
     }
 
+    fn launch_at_login(&self) -> Result<bool, Unavailable> {
+        launch_at_login_status().map(launch_at_login_enabled)
+    }
+
     fn set_launch_at_login(&mut self, enabled: bool) -> Result<(), Unavailable> {
+        // Idempotent: avoid ServiceManagement errors when already in the requested state.
+        if let Ok(current) = self.launch_at_login()
+            && current == enabled
+        {
+            return Ok(());
+        }
         let _pool = AutoreleasePool::push();
         // SAFETY: Dynamically resolves `SMAppService` (macOS 13+) and invokes
         // `registerAndReturnError:` or `unregisterAndReturnError:` with a valid
@@ -547,6 +587,13 @@ impl Platform for MacOsPlatform {
                     Err(Unavailable::TemporarilyUnavailable)
                 }
             }
+            Capability::SystemTray => {
+                if status_bar_available() {
+                    Ok(())
+                } else {
+                    Err(Unavailable::Unsupported)
+                }
+            }
             Capability::LaunchAtLogin => {
                 if sm_app_service_available() {
                     Ok(())
@@ -592,6 +639,7 @@ mod tests {
 
         // Always-supported passive desktop capabilities on macOS.
         assert_eq!(platform.probe(Capability::GlobalShortcuts), Ok(()));
+        assert_eq!(platform.probe(Capability::SystemTray), Ok(()));
         assert_eq!(platform.probe(Capability::PermissionSettings), Ok(()));
         assert_eq!(platform.probe(Capability::MediaPause), Ok(()));
 
@@ -610,6 +658,15 @@ mod tests {
         // without panicking or prompting.
         let _ = platform.probe(Capability::LaunchAtLogin);
         let _ = platform.probe(Capability::PlaybackVolume);
+    }
+
+    #[test]
+    fn sm_app_service_status_mapping_matches_login_availability() {
+        assert!(!launch_at_login_enabled(0)); // NotRegistered
+        assert!(launch_at_login_enabled(1)); // Enabled
+        assert!(launch_at_login_enabled(2)); // RequiresApproval
+        assert!(!launch_at_login_enabled(3)); // NotFound
+        assert!(!launch_at_login_enabled(99));
     }
 
     #[test]

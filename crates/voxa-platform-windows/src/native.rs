@@ -717,7 +717,7 @@ mod tests {
             Some(InsertionFacility::WindowsSendInput)
         );
         let report = platform.capability_report();
-        assert_eq!(report.len(), 9);
+        assert_eq!(report.len(), 10);
         assert!(platform.probe(Capability::GlobalShortcuts).is_err());
     }
 }

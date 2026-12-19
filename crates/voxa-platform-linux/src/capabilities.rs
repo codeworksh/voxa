@@ -281,6 +281,7 @@ impl LinuxCapabilities {
                     Err(Unavailable::Unsupported)
                 }
             }
+            Capability::SystemTray => Err(Unavailable::Unsupported),
             Capability::LaunchAtLogin => {
                 if self.session.backend != SessionBackend::Unavailable
                     && self.system.autostart_available

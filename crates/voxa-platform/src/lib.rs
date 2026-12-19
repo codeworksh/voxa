@@ -6,10 +6,13 @@
 #![forbid(unsafe_code)]
 
 pub mod insertion;
+pub mod instance;
 pub mod media;
 pub mod permissions;
 pub mod playback;
+pub mod registration;
 pub mod shortcuts;
+pub mod tray;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Permission {
@@ -86,6 +89,10 @@ pub trait Clipboard {
 pub trait SystemIntegration {
     fn open_permission_settings(&mut self, permission: Permission) -> Result<(), Unavailable>;
     fn set_launch_at_login(&mut self, enabled: bool) -> Result<(), Unavailable>;
+    /// Passive query for the current login registration state.
+    fn launch_at_login(&self) -> Result<bool, Unavailable> {
+        Err(Unavailable::Unsupported)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,6 +103,7 @@ pub enum Capability {
     ExplicitCopy,
     LocalClipboardLease,
     PermissionSettings,
+    SystemTray,
     LaunchAtLogin,
     PlaybackVolume,
     MediaPause,
@@ -110,6 +118,7 @@ pub enum Fallback {
     ImportAudioFile,
     SelectTextManually,
     OpenSystemSettingsManually,
+    OpenFromDock,
     LaunchManually,
     AdjustPlaybackManually,
     PauseMediaManually,
@@ -129,6 +138,7 @@ impl Capability {
                     Fallback::SelectTextManually
                 }
                 Self::PermissionSettings => Fallback::OpenSystemSettingsManually,
+                Self::SystemTray => Fallback::OpenFromDock,
                 Self::LaunchAtLogin => Fallback::LaunchManually,
                 Self::PlaybackVolume => Fallback::AdjustPlaybackManually,
                 Self::MediaPause => Fallback::PauseMediaManually,
