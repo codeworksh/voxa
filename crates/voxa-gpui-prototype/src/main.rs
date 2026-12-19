@@ -18,6 +18,8 @@ mod history;
 #[cfg(target_os = "macos")]
 mod home;
 #[cfg(target_os = "macos")]
+mod insights;
+#[cfg(target_os = "macos")]
 mod models;
 #[cfg(target_os = "macos")]
 mod navigation;
