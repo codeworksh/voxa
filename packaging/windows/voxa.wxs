@@ -1,0 +1,140 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  WiX v4 MSI installer definition for Voxa on Windows.
+
+  Build with:
+    wix build packaging/windows/voxa.wxs -arch x64 \
+      -d ProductVersion=0.1.0 \
+      -d StageDir=target/windows-package/x64/stage \
+      -o target/windows-package/x64/Voxa-0.1.0-x64.msi
+
+  Optional app-local VC++ runtime DLLs can be passed via a generated fragment
+  (see packaging/windows/package.ps1) without modifying this base definition.
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package
+    Name="Voxa"
+    Manufacturer="Codework"
+    Version="$(var.ProductVersion)"
+    UpgradeCode="8E7B4C2A-9F31-4D68-B5A2-3C1E7D4F9A01"
+    Scope="perMachine"
+    InstallerVersion="500"
+    Compressed="yes"
+    Language="1033">
+
+    <SummaryInformation
+      Description="Voxa offline-first desktop dictation installer"
+      Manufacturer="Codework" />
+
+    <MajorUpgrade
+      DowngradeErrorMessage="A newer version of [ProductName] is already installed."
+      AllowSameVersionUpgrades="no"
+      Schedule="afterInstallInitialize" />
+
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="Voxa">
+        <Directory Id="LicensesFolder" Name="licenses" />
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="ApplicationProgramsFolder" Name="Voxa" />
+    </StandardDirectory>
+
+    <ComponentGroup Id="VoxaCoreComponents">
+      <Component Id="VoxaAppExecutable" Directory="INSTALLFOLDER" Guid="B7F2D9A1-4E63-4A8C-9D15-7C3E8B2A6F10">
+        <File
+          Id="VoxaExe"
+          Name="voxa.exe"
+          Source="$(var.StageDir)\voxa.exe"
+          KeyPath="yes" />
+      </Component>
+
+      <!-- Co-located with voxa.exe per InstallLayout::Windows in voxa-speech-client. -->
+      <Component Id="VoxaSpeechWorker" Directory="INSTALLFOLDER" Guid="C4A8E1F3-7B29-4C5D-8E42-9A6D1F5B3C20">
+        <File
+          Id="VoxaSpeechExe"
+          Name="voxa-speech.exe"
+          Source="$(var.StageDir)\voxa-speech.exe"
+          KeyPath="yes" />
+      </Component>
+
+      <Component Id="VoxaPackageManifest" Directory="INSTALLFOLDER" Guid="D9E3B5C7-2A41-4F6E-B813-4C7A9E2D5F30">
+        <File
+          Id="VoxaPackageManifestJson"
+          Name="voxa-package-manifest.json"
+          Source="$(var.StageDir)\voxa-package-manifest.json"
+          KeyPath="yes" />
+      </Component>
+
+      <Component Id="VoxaWindowsReadme" Directory="INSTALLFOLDER" Guid="E1C6A8D4-5F72-4B9A-A326-8D4F1C9E7A40">
+        <File
+          Id="VoxaWindowsReadmeTxt"
+          Name="README-Windows.txt"
+          Source="$(var.StageDir)\README-Windows.txt"
+          KeyPath="yes" />
+      </Component>
+
+      <Component Id="VoxaLicenseMain" Directory="LicensesFolder" Guid="F2D7B9E5-6A83-4C1B-9437-1E5A2D8F6B50">
+        <File
+          Id="LicenseMainTxt"
+          Name="LICENSE.txt"
+          Source="$(var.StageDir)\licenses\LICENSE.txt"
+          KeyPath="yes" />
+      </Component>
+
+      <Component Id="VoxaLicenseApache" Directory="LicensesFolder" Guid="1A8E3C6F-7B94-4D2C-8548-2F6B3E9A7C60">
+        <File
+          Id="LicenseApacheTxt"
+          Name="Apache-2.0.txt"
+          Source="$(var.StageDir)\licenses\Apache-2.0.txt"
+          KeyPath="yes" />
+      </Component>
+
+      <Component Id="VoxaLicenseHexMit" Directory="LicensesFolder" Guid="2B9F4D7A-8C15-4E3D-9659-3A7C4F1B8D70">
+        <File
+          Id="LicenseHexMitTxt"
+          Name="Hex-MIT.txt"
+          Source="$(var.StageDir)\licenses\Hex-MIT.txt"
+          KeyPath="yes" />
+      </Component>
+
+      <Component Id="VoxaLicenseCleanup" Directory="LicensesFolder" Guid="3C1A5E8B-9D26-4F4E-A76A-4B8D5A2C9E80">
+        <File
+          Id="LicenseCleanupTxt"
+          Name="Cleanup.txt"
+          Source="$(var.StageDir)\licenses\Cleanup.txt"
+          KeyPath="yes" />
+      </Component>
+
+      <Component Id="VoxaStartMenuShortcut" Directory="ApplicationProgramsFolder" Guid="4D2B6F9C-1E37-4A5F-B87B-5C9E6B3D1F90">
+        <Shortcut
+          Id="StartMenuVoxaShortcut"
+          Name="Voxa"
+          Description="Offline-first desktop dictation"
+          Target="[INSTALLFOLDER]voxa.exe"
+          WorkingDirectory="INSTALLFOLDER" />
+        <RemoveFolder
+          Id="RemoveApplicationProgramsFolder"
+          Directory="ApplicationProgramsFolder"
+          On="uninstall" />
+        <RegistryValue
+          Root="HKCU"
+          Key="Software\Codework\Voxa"
+          Name="StartMenuShortcut"
+          Type="integer"
+          Value="1"
+          KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <Feature Id="MainApplication" Title="Voxa" Level="1" ConfigurableDirectory="INSTALLFOLDER">
+      <ComponentGroupRef Id="VoxaCoreComponents" />
+      <?ifdef IncludeRuntimeDlls?>
+      <ComponentGroupRef Id="VoxaRuntimeDllComponents" />
+      <?endif?>
+    </Feature>
+  </Package>
+</Wix>
