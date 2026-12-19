@@ -138,6 +138,47 @@ def check_worker_handshake(worker, arch, host_arch, version):
             process.wait(timeout=10)
 
 
+def check_code_signature(target, expected_id, entitlements_path):
+    verify = subprocess.run(
+        ["/usr/bin/codesign", "--verify", "--deep", "--strict", "--verbose=2", str(target)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert verify.returncode == 0, verify.stderr
+
+    details = subprocess.run(
+        ["/usr/bin/codesign", "-dvv", str(target)],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert details.returncode == 0, details.stderr
+    assert f"Identifier={expected_id}\n" in details.stderr, details.stderr
+    assert re.search(
+        r"^CodeDirectory .*flags=.*\([^)]*\bruntime\b[^)]*\)", details.stderr, re.M
+    ), f"Hardened Runtime missing on {target}:\n{details.stderr}"
+
+    entitlements_proc = subprocess.run(
+        ["/usr/bin/codesign", "-d", "--entitlements", "-", "--xml", str(target)],
+        capture_output=True,
+        timeout=10,
+    )
+    assert entitlements_proc.returncode == 0, entitlements_proc.stderr
+    with entitlements_path.open("rb") as source:
+        expected_entitlements = plistlib.load(source)
+    actual_entitlements = (
+        plistlib.loads(entitlements_proc.stdout)
+        if entitlements_proc.stdout.strip()
+        else {}
+    )
+    assert actual_entitlements == expected_entitlements, (
+        target,
+        actual_entitlements,
+        expected_entitlements,
+    )
+
+
 def check_bundle(bundle, arch, smoke_tagger):
     host_arch = platform.machine()
     assert host_arch in ("arm64", "x86_64"), host_arch
@@ -186,16 +227,18 @@ def check_bundle(bundle, arch, smoke_tagger):
         installed = pathlib.Path(temp) / "Applications" / "Voxa.app"
         installed.parent.mkdir(parents=True)
         shutil.copytree(bundle, installed, symlinks=True)
-        verify = subprocess.run(
-            ["/usr/bin/codesign", "--verify", "--strict", "--verbose=2", str(installed)],
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-        assert verify.returncode == 0, verify.stderr
-
         installed_exe = installed / "Contents/MacOS/voxa"
         installed_worker = installed / "Contents/Helpers/voxa-speech"
+        check_code_signature(
+            installed_worker,
+            "sh.codework.voxa.speech",
+            root / "packaging/macos/voxa-speech.entitlements",
+        )
+        check_code_signature(
+            installed,
+            "sh.codework.voxa",
+            root / "packaging/macos/Voxa.entitlements",
+        )
         result = subprocess.run(
             command_for_arch([str(installed_exe), "--version"], arch, host_arch),
             capture_output=True,
