@@ -758,6 +758,12 @@ impl TestSignal {
     }
 }
 
+struct ActiveTestCapture {
+    selection: InputSelection,
+    stop: Arc<AtomicBool>,
+    thread: thread::Thread,
+}
+
 /// Deterministic microphone backend used for tests and machines without an
 /// input device. It emits a known test signal and never opens hardware.
 pub struct TestSignalBackend {
@@ -767,6 +773,8 @@ pub struct TestSignalBackend {
     available: bool,
     devices: Vec<InputDevice>,
     running: Arc<AtomicBool>,
+    active: Option<ActiveTestCapture>,
+    last_selection: Option<InputSelection>,
 }
 
 impl Default for TestSignalBackend {
@@ -785,6 +793,8 @@ impl TestSignalBackend {
             available: true,
             devices: Vec::new(),
             running: Arc::new(AtomicBool::new(false)),
+            active: None,
+            last_selection: None,
         }
     }
 
@@ -807,9 +817,19 @@ impl TestSignalBackend {
     }
 
     /// Change availability after construction, for example to simulate a
-    /// device that disappears and returns between sessions.
+    /// device that disappears and returns between sessions or system suspend.
+    /// Marking hardware unavailable while a capture session is running
+    /// immediately interrupts the live capture thread.
     pub fn set_available(&mut self, available: bool) {
         self.available = available;
+        if !available {
+            self.interrupt_active();
+        }
+    }
+
+    /// Most recent selection accepted by `start` or `start_selected`.
+    pub fn last_selection(&self) -> Option<&InputSelection> {
+        self.last_selection.as_ref()
     }
 
     /// Adjust the test signal interval between callbacks.
@@ -841,23 +861,33 @@ impl TestSignalBackend {
         }
     }
 
-    /// Simulate a device disappearing; capture on it then fails explicitly.
+    /// Simulate a device disappearing; future capture on it fails explicitly,
+    /// and an active capture pinned to that device is interrupted immediately.
     pub fn disconnect_device(&mut self, id: &InputDeviceId) -> bool {
         let Some(index) = self.devices.iter().position(|device| device.id() == id) else {
             return false;
         };
         self.devices.remove(index);
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|active| active.selection.device_id() == Some(id))
+        {
+            self.interrupt_active();
+        }
         true
     }
-}
 
-impl MicrophoneCapture for TestSignalBackend {
-    fn kind(&self) -> CaptureBackendKind {
-        CaptureBackendKind::TestSignal
+    fn interrupt_active(&mut self) {
+        if let Some(active) = self.active.take() {
+            active.stop.store(true, Ordering::Release);
+            active.thread.unpark();
+        }
     }
 
-    fn start(
+    fn start_with_selection(
         &mut self,
+        selection: InputSelection,
         config: CaptureConfig,
         sink: CaptureSink,
     ) -> Result<CaptureSession, CaptureError> {
@@ -903,10 +933,30 @@ impl MicrophoneCapture for TestSignalBackend {
                 self.running.store(false, Ordering::Release);
                 CaptureError::HardwareUnavailable
             })?;
+        self.active = Some(ActiveTestCapture {
+            selection: selection.clone(),
+            stop: stop.clone(),
+            thread: thread.thread().clone(),
+        });
+        self.last_selection = Some(selection);
         Ok(CaptureSession {
             stop,
             thread: Some(thread),
         })
+    }
+}
+
+impl MicrophoneCapture for TestSignalBackend {
+    fn kind(&self) -> CaptureBackendKind {
+        CaptureBackendKind::TestSignal
+    }
+
+    fn start(
+        &mut self,
+        config: CaptureConfig,
+        sink: CaptureSink,
+    ) -> Result<CaptureSession, CaptureError> {
+        self.start_with_selection(InputSelection::SystemDefault, config, sink)
     }
 
     fn start_selected(
@@ -916,12 +966,14 @@ impl MicrophoneCapture for TestSignalBackend {
         sink: CaptureSink,
     ) -> Result<CaptureSession, CaptureError> {
         match selection {
-            InputSelection::SystemDefault => self.start(config, sink),
+            InputSelection::SystemDefault => {
+                self.start_with_selection(InputSelection::SystemDefault, config, sink)
+            }
             InputSelection::Device(id) => {
                 if !self.devices.iter().any(|device| device.id() == id) {
                     return Err(CaptureError::SelectedDeviceUnavailable);
                 }
-                self.start(config, sink)
+                self.start_with_selection(selection.clone(), config, sink)
             }
         }
     }
